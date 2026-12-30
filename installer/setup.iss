@@ -3,7 +3,7 @@
 ; Node.js, OpenSSL, Git 등 개발환경이 전혀 없는 PC에서도 단독 실행된다.
 
 #ifndef AppVersion
-  #define AppVersion "0.2.1"
+  #define AppVersion "0.2.2"
 #endif
 
 [Setup]
