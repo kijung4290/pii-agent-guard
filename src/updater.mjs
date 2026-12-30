@@ -5,7 +5,6 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
-import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { APP_VERSION, DEFAULT_GITHUB_REPO, isStandaloneExe } from './runtime.mjs';
@@ -31,6 +30,10 @@ export function compareVersions(a, b) {
 function fetchUrl(urlStr, { maxRedirects = 5, timeoutMs = 15000 } = {}) {
   return new Promise((resolve, reject) => {
     const parsed = new URL(urlStr);
+    if (parsed.protocol !== 'https:' && parsed.hostname !== '127.0.0.1') {
+      reject(new Error('업데이트는 HTTPS 주소에서만 받을 수 있습니다.'));
+      return;
+    }
     const mod = parsed.protocol === 'http:' ? http : https;
     const req = mod.request(parsed, {
       method: 'GET',
@@ -167,26 +170,27 @@ export async function applyUpdate(options = {}) {
     throw new Error(`실행 파일 다운로드 실패 (HTTP ${exeRes.status})`);
   }
 
-  // 2) SHA-256 검증 (SHA256SUMS.txt가 있으면 반드시 일치해야 교체)
-  if (info.checksumAsset) {
-    const sumRes = await fetchUrl(info.checksumAsset.url, { timeoutMs: 15000 });
-    if (sumRes.status !== 200) throw new Error(`체크섬 파일 다운로드 실패 (HTTP ${sumRes.status})`);
-    const sums = parseSha256Sums(sumRes.body.toString('utf8'));
-    const expected = sums.get(info.exeAsset.name);
-    if (!expected) throw new Error(`SHA256SUMS.txt에 ${info.exeAsset.name} 항목이 없습니다.`);
-    const actual = sha256Buffer(exeRes.body);
-    if (actual !== expected) {
-      throw new Error(`SHA-256 무결성 검증 실패 (기대: ${expected.slice(0, 12)}..., 실제: ${actual.slice(0, 12)}...)`);
-    }
+  // 2) SHA-256 검증 (체크섬 파일이 없거나 값이 다르면 교체하지 않음)
+  if (!info.checksumAsset) {
+    throw new Error('릴리스에 SHA256SUMS.txt가 없어 파일을 검증할 수 없습니다. 업데이트를 중단했습니다.');
   }
-
-  const tmpFile = path.join(os.tmpdir(), `pii-guard-update-${Date.now()}.exe`);
-  fs.writeFileSync(tmpFile, exeRes.body);
+  const sumRes = await fetchUrl(info.checksumAsset.url, { timeoutMs: 15000 });
+  if (sumRes.status !== 200) throw new Error(`체크섬 파일 다운로드 실패 (HTTP ${sumRes.status})`);
+  const expected = parseSha256Sums(sumRes.body.toString('utf8')).get(info.exeAsset.name);
+  if (!expected) throw new Error(`SHA256SUMS.txt에 ${info.exeAsset.name} 항목이 없습니다.`);
+  const actual = sha256Buffer(exeRes.body);
+  if (actual !== expected) {
+    throw new Error(`SHA-256 무결성 검증 실패 (기대: ${expected.slice(0, 12)}..., 실제: ${actual.slice(0, 12)}...)`);
+  }
 
   if (options.dryRun) {
-    fs.unlinkSync(tmpFile);
     return { updated: true, dryRun: true, ...info };
   }
+
+  // 같은 폴더에 받아 두고 이름만 바꿔, 교체 도중에 끊겨도 반쯤 쓰인 실행 파일이 남지 않게 한다.
+  const newFile = `${targetExe}.new`;
+  fs.writeFileSync(newFile, exeRes.body);
+  if (process.platform !== 'win32') fs.chmodSync(newFile, 0o755);
 
   // 3) 실행 중인 프록시·위젯 중지 후 원자적 교체 (Windows는 실행 중 exe rename 허용)
   if (!options.skipRestart) {
@@ -202,11 +206,7 @@ export async function applyUpdate(options = {}) {
     fs.renameSync(targetExe, oldPath);
   }
   try {
-    fs.copyFileSync(tmpFile, targetExe);
-    if (process.platform !== 'win32') {
-      try { fs.chmodSync(targetExe, 0o755); } catch {}
-    }
-    fs.unlinkSync(tmpFile);
+    fs.renameSync(newFile, targetExe);
   } catch (err) {
     // 교체 실패 시 원본 즉시 롤백
     if (fs.existsSync(oldPath) && !fs.existsSync(targetExe)) {
@@ -217,7 +217,7 @@ export async function applyUpdate(options = {}) {
 
   // 4) 새 버전 바이너리로 기존 맞춤 프로필을 보존하며 설정(훅·위젯·IDE 확장) 최신화 및 프록시·위젯 재시작
   if (!options.skipRestart) {
-    spawnSync(targetExe, ['init', '--preserve-profile'], { stdio: 'ignore', windowsHide: true, timeout: 15000 });
+    spawnSync(targetExe, ['init', '--preserve-profile'], { stdio: 'ignore', windowsHide: true, timeout: 60000 });
     const relaunch = spawn(targetExe, ['ensure', '--quiet'], {
       detached: true,
       stdio: 'ignore',

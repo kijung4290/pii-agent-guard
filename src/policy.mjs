@@ -228,6 +228,12 @@ export async function removeException(term) {
   return savePolicy(state);
 }
 
+/** 통계에 쓰는 오늘 날짜(PC 시각 기준). UTC로 세면 한국에서는 오전 9시에 날짜가 바뀐다. */
+export function todayKey(now = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+}
+
 /**
  * 차단 통계 기록: 원문·도메인·파일명은 저장하지 않고 날짜별·항목별 건수만 누적한다.
  */
@@ -235,7 +241,7 @@ export function recordStat(source, counts = {}) {
   try {
     const { statsFile } = getPaths();
     ensureDir(statsFile);
-    const day = new Date().toISOString().slice(0, 10);
+    const day = todayKey();
     const data = fs.existsSync(statsFile) ? JSON.parse(fs.readFileSync(statsFile, 'utf8')) : { days: {} };
     if (!data.days[day]) data.days[day] = { blocked: 0, bySource: {}, byType: {} };
     const slot = data.days[day];

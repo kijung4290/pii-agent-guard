@@ -16,6 +16,9 @@ import { compressBody, decompressBody, extractInspectableContent, isInferencePat
 const RECENT_TTL_MS = 5 * 60 * 1000;
 const RECENT_MAX = 20;
 
+// 프록시와 앱 사이에서만 쓰는 헤더라 상대 서버로 넘기지 않는다.
+const HOP_HEADERS = ['proxy-connection', 'proxy-authorization', 'proxy-authenticate', 'keep-alive', 'te', 'trailer'];
+
 function makeWsTextFrame(str) {
   const payload = Buffer.from(str, 'utf8');
   const len = payload.length;
@@ -418,11 +421,13 @@ export async function startProxyServer(options = {}) {
     });
 
     upReq.on('response', (upRes) => {
+      // 업그레이드 거절(401·426 등) 응답. 본문은 청크가 풀린 채로 오므로 전송 방식 헤더를 빼고 연결 종료로 끝을 알린다.
       let respHead = `HTTP/1.1 ${upRes.statusCode} ${upRes.statusMessage || ''}\r\n`;
       for (let i = 0; i < upRes.rawHeaders.length; i += 2) {
+        if (/^(?:transfer-encoding|connection|keep-alive)$/i.test(upRes.rawHeaders[i])) continue;
         respHead += `${upRes.rawHeaders[i]}: ${upRes.rawHeaders[i + 1]}\r\n`;
       }
-      respHead += '\r\n';
+      respHead += 'Connection: close\r\n\r\n';
       clientSocket.write(respHead);
       upRes.pipe(clientSocket);
     });
@@ -434,13 +439,13 @@ export async function startProxyServer(options = {}) {
     upReq.end();
   }
 
-  function handleDecryptedRequest(host, port, req, res) {
+  function handleDecryptedRequest(host, port, req, res, { secure = true, requestPath = req.url || '/' } = {}) {
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
     req.on('end', async () => {
       const body = Buffer.concat(chunks);
       const method = req.method || 'GET';
-      const urlPath = req.url || '/';
+      const urlPath = requestPath;
       const inspectable = (method === 'POST' || method === 'PUT' || method === 'PATCH')
         && body.length > 0
         && (options.inspectAllPaths || isInferencePath(urlPath));
@@ -538,15 +543,16 @@ export async function startProxyServer(options = {}) {
       }
 
       // 원본 또는 가림 처리된 본문 전달
-      const isIp = /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host);
-      const upReq = https.request({
+      const isIp = net.isIP(host) !== 0;
+      for (const name of HOP_HEADERS) delete outHeaders[name];
+      const upReq = (secure ? https : http).request({
         host,
-        port: Number(port) || 443,
+        port: Number(port) || (secure ? 443 : 80),
         method,
         path: urlPath,
         headers: outHeaders,
-        ...(isIp ? {} : { servername: host }),
-        ca: options.upstreamCa,
+        ...(!secure || isIp ? {} : { servername: host }),
+        ...(secure ? { ca: options.upstreamCa } : {}),
       }, (upRes) => {
         res.writeHead(upRes.statusCode || 502, upRes.headers);
         upRes.pipe(res);
@@ -563,7 +569,50 @@ export async function startProxyServer(options = {}) {
     });
   }
 
+  /**
+   * HTTP_PROXY를 쓰는 프로그램(curl·npm·pip 등)의 평문 http:// 요청 전달.
+   * 검사 대상 호스트는 HTTPS와 같은 검사를 거치고, 나머지는 본문을 모으지 않고 바로 흘려보낸다.
+   */
+  function handlePlainRequest(req, res) {
+    let target;
+    try {
+      target = new URL(req.url);
+    } catch {
+      res.writeHead(400, { 'content-type': 'text/plain' });
+      res.end('Bad request URL');
+      return;
+    }
+    const host = target.hostname.replace(/^\[|\]$/g, '');
+    const requestPath = `${target.pathname}${target.search}`;
+    if (shouldInspectHost(host)) {
+      handleDecryptedRequest(host, target.port, req, res, { secure: false, requestPath });
+      return;
+    }
+    onEvent({ event: 'PASSTHROUGH', host, port: Number(target.port) || 80 });
+    const headers = { ...req.headers };
+    for (const name of HOP_HEADERS) delete headers[name];
+    const upReq = http.request({ host, port: Number(target.port) || 80, method: req.method, path: requestPath, headers }, (upRes) => {
+      res.writeHead(upRes.statusCode || 502, upRes.headers);
+      upRes.pipe(res);
+      upRes.on('error', () => res.destroy());
+    });
+    upReq.on('error', () => {
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      res.writeHead(502, { 'content-type': 'text/plain' });
+      res.end('Upstream connection failed');
+    });
+    res.on('close', () => { if (!res.writableFinished) upReq.destroy(); });
+    req.pipe(upReq);
+  }
+
   const server = http.createServer((req, res) => {
+    if (/^http:\/\//i.test(req.url || '')) {
+      handlePlainRequest(req, res);
+      return;
+    }
     const authOk = req.headers['x-pii-guard-token'] === controlToken;
     if (req.url === '/__health') {
       const policyState = policyGetter();
@@ -646,7 +695,7 @@ export async function startProxyServer(options = {}) {
     trackSocket(clientSocket);
     const raw = req.url || '';
     const lastColon = raw.lastIndexOf(':');
-    const host = lastColon > 0 ? raw.slice(0, lastColon) : raw;
+    const host = (lastColon > 0 ? raw.slice(0, lastColon) : raw).replace(/^\[|\]$/g, '');
     const port = lastColon > 0 ? Number(raw.slice(lastColon + 1)) || 443 : 443;
 
     if (!shouldInspectHost(host)) {

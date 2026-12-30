@@ -1,6 +1,7 @@
 // Layer 1: Claude Code · Codex · Antigravity 3종 공용 Lifecycle Hook 어댑터.
 // - action='mask'일 때:
-//   * Claude Code / Codex: Layer 2 로컬 DLP 프록시가 최종 출구에서 자동 가림 전송하므로 훅은 통과(단, 프록시 꺼짐 시 Fail-Closed)
+//   * Claude Code / Codex: Layer 2 로컬 DLP 프록시가 최종 출구에서 자동 가림 전송하므로 훅은 통과
+//     (프록시가 꺼지면 연결이 거절되고, 프록시를 쓰지 않는 앱에서는 훅이 직접 차단)
 //   * Antigravity: read_file 호출 시 가린 임시 사본을 만들고 overwrite.Path로 자동 치환, 프롬프트는 차단 + 가린 문장 클립보드 복사
 // - action='block'일 때: 3종 모두 1차 사전 차단 수행
 import crypto from 'node:crypto';
@@ -27,6 +28,22 @@ function extractCandidateFilePath(args = {}, cwd = process.cwd()) {
 function extractCommandText(args = {}) {
   if (!args || typeof args !== 'object') return '';
   return String(args.CommandLine || args.command || args.cmd || '');
+}
+
+/**
+ * 이 앱의 통신이 로컬 프록시를 지나는지 환경변수로 확인한다.
+ * 전역 프록시 환경변수를 끄고 데스크톱 앱을 쓰는 경우처럼 프록시를 거치지 않으면 가림 치환이 일어나지 않는다.
+ */
+export function usesGuardProxy(policyState, env = process.env) {
+  const port = Number(policyState?.prefs?.proxyPort) || 18765;
+  return [env.HTTPS_PROXY, env.https_proxy].some((value) => {
+    try {
+      const url = new URL(value);
+      return ['127.0.0.1', 'localhost'].includes(url.hostname) && Number(url.port) === port;
+    } catch {
+      return false;
+    }
+  });
 }
 
 function tryCopyToClipboard(text) {
@@ -78,7 +95,8 @@ export async function evaluateHook(agent, payload = {}, policyState = loadPolicy
 
   const action = policyState?.prefs?.action || 'mask';
   // Claude Code / Codex는 action='mask'일 때 Layer 2 프록시가 최종 출구에서 자동 가림 치환을 담당한다.
-  if ((agent === 'claude' || agent === 'codex') && action === 'mask') {
+  // 프록시를 거치지 않는 앱에서는 원문이 그대로 나가므로 통과시키지 않고 아래에서 직접 검사해 막는다.
+  if ((agent === 'claude' || agent === 'codex') && action === 'mask' && usesGuardProxy(policyState)) {
     return formatToolAllow(agent);
   }
 

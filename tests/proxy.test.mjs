@@ -41,7 +41,12 @@ const mockUpstream = https.createServer({ cert: upstreamLeaf.certPem, key: upstr
 });
 
 // 최소 RFC 6455 서버 핸드셰이크 및 수신 프레임 기록
+let rejectUpgrade = false;
 mockUpstream.on('upgrade', (req, socket) => {
+  if (rejectUpgrade) {
+    socket.end('HTTP/1.1 426 Upgrade Required\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n{"error":\r\n8\r\n"no ws"}\r\n0\r\n\r\n');
+    return;
+  }
   const key = req.headers['sec-websocket-key'];
   const accept = crypto.createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
   socket.write(
@@ -304,6 +309,86 @@ try {
     assert.ok(!upstreamWsMessages.some((m) => m.includes('김민수')), '개인정보 프레임은 업스트림에 0바이트');
     const joined = Buffer.concat(receivedFromProxy).toString('utf8');
     assert.ok(joined.includes('pii_blocked'), '클라이언트에 에러 이벤트 전달');
+  });
+
+  await test('mask 모드: @파일로 첨부한 내용(<system-reminder> 안)도 가려져 전송됨', async () => {
+    setAction('mask');
+    upstreamHttpBodies = [];
+    const text = '<system-reminder>\nResult of calling the Read tool:\n1\t김민수,010-2345-6789\n</system-reminder>\n박영희 씨 010-9876-5432도 정리해줘';
+    const res = await sendHttpsPost('/v1/messages', Buffer.from(JSON.stringify({ messages: [{ role: 'user', content: [{ type: 'text', text }] }] })));
+    assert.equal(res.status, 200);
+    assert.ok(!/김민수|박영희|2345-6789|9876-5432/.test(upstreamHttpBodies[0]), upstreamHttpBodies[0]);
+    assert.ok(upstreamHttpBodies[0].includes('Result of calling the Read tool'), '메타 문구는 그대로');
+  });
+
+  await test('HTTP_PROXY를 쓰는 프로그램의 평문 http:// 요청도 그대로 전달하고, 검사 대상 호스트면 가림', async () => {
+    const seen = [];
+    const plain = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        seen.push({ url: req.url, headers: req.headers, body: Buffer.concat(chunks).toString('utf8') });
+        res.writeHead(201, { 'x-from': 'plain' });
+        res.end('PLAIN-OK');
+      });
+    });
+    await new Promise((r) => plain.listen(0, r));
+    const ask = (host, urlPath, body = '') => new Promise((resolve, reject) => {
+      const req = http.request({
+        host: '127.0.0.1',
+        port: proxy.port,
+        method: body ? 'POST' : 'GET',
+        path: `http://${host}:${plain.address().port}${urlPath}`,
+        headers: { 'proxy-connection': 'keep-alive', ...(body ? { 'content-length': Buffer.byteLength(body) } : {}) },
+      }, (res) => {
+        let text = '';
+        res.on('data', (c) => { text += c; });
+        res.on('end', () => resolve({ status: res.statusCode, from: res.headers['x-from'], text }));
+      });
+      req.on('error', reject);
+      req.end(body);
+    });
+    try {
+      assert.deepEqual(await ask('127.0.0.1', '/pkg?a=1'), { status: 201, from: 'plain', text: 'PLAIN-OK' });
+      assert.equal(seen[0].url, '/pkg?a=1');
+      assert.equal(seen[0].headers['proxy-connection'], undefined);
+      setAction('mask');
+      await ask('localhost', '/v1/messages', JSON.stringify({ messages: [{ role: 'user', content: '김민수 씨 010-2345-6789' }] }));
+      assert.ok(seen[1].body.includes('[이름1]') && !seen[1].body.includes('김민수'), seen[1].body);
+      const refused = await new Promise((resolve) => {
+        http.get({ host: '127.0.0.1', port: proxy.port, path: 'http://127.0.0.1:1/' }, (res) => { res.resume(); resolve(res.statusCode); });
+      });
+      assert.equal(refused, 502);
+    } finally {
+      plain.closeAllConnections();
+      plain.close();
+    }
+  });
+
+  await test('WebSocket 업그레이드 거절 응답은 올바른 HTTP 응답으로 전달됨(HTTP 폴백 가능)', async () => {
+    rejectUpgrade = true;
+    try {
+      const sock = await connectViaProxy('localhost', upstreamPort);
+      const { status, body } = await new Promise((resolve, reject) => {
+        const req = https.request({
+          host: 'localhost',
+          path: '/v1/responses',
+          headers: { Upgrade: 'websocket', Connection: 'Upgrade', 'Sec-WebSocket-Key': 'YWFhYWFhYWFhYWFhYWFhYQ==', 'Sec-WebSocket-Version': '13' },
+          createConnection: () => sock,
+        }, (res) => {
+          let text = '';
+          res.on('data', (c) => { text += c; });
+          res.on('end', () => resolve({ status: res.statusCode, body: text }));
+          res.on('error', reject);
+        });
+        req.on('error', reject);
+        req.end();
+      });
+      assert.equal(status, 426);
+      assert.equal(body, '{"error":"no ws"}');
+    } finally {
+      rejectUpgrade = false;
+    }
   });
 
   await test('/__recent API는 토큰 인증 후 메모리 차단 목록(가린 문장)을 반환함', async () => {

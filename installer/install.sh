@@ -56,15 +56,18 @@ case "$ARCH_RAW" in
 esac
 
 ASSET_NAME="pii-guard-${OS_NAME}-${ARCH_NAME}"
-API_URL="https://api.github.com/repos/${REPO}/releases/latest"
 
 echo "[PII Agent Guard] 최신 GitHub 릴리스를 확인하는 중... (${OS_NAME}/${ARCH_NAME})"
-RELEASE_JSON="$(curl -fsSL -H "User-Agent: pii-agent-guard-installer" "$API_URL")"
-TAG="$(printf '%s' "$RELEASE_JSON" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n1 | sed -E 's/.*"([^"]+)"$/\1/')"
-if [ -z "$TAG" ]; then
-  echo "[오류] 최신 릴리스 태그를 확인하지 못했습니다." >&2
-  exit 1
-fi
+# GitHub API는 같은 인터넷 주소에서 1시간에 60번까지만 조회할 수 있어, 최신 릴리스 페이지의 이동 주소로 버전을 확인한다.
+LATEST_URL="$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
+TAG="${LATEST_URL##*/}"
+case "$TAG" in
+  v[0-9]*) ;;
+  *)
+    echo "[오류] 최신 릴리스 버전을 확인하지 못했습니다." >&2
+    exit 1
+    ;;
+esac
 
 BIN_URL="https://github.com/${REPO}/releases/download/${TAG}/${ASSET_NAME}"
 SUM_URL="https://github.com/${REPO}/releases/download/${TAG}/SHA256SUMS.txt"
@@ -79,23 +82,25 @@ echo "[PII Agent Guard] ${TAG} (${ASSET_NAME}) 다운로드 중..."
 curl -fsSL "$BIN_URL" -o "$TMP_BIN"
 
 echo "[PII Agent Guard] SHA-256 무결성 검증 중..."
-if curl -fsSL "$SUM_URL" -o "${TMP_DIR}/SHA256SUMS.txt" 2>/dev/null; then
-  EXPECTED="$(grep -E "[[:space:]]\*?${ASSET_NAME}$" "${TMP_DIR}/SHA256SUMS.txt" | awk '{print tolower($1)}' | head -n1 || true)"
-  if [ -z "$EXPECTED" ]; then
-    echo "[오류] SHA256SUMS.txt에서 ${ASSET_NAME} 체크섬을 찾지 못했습니다." >&2
-    exit 1
-  fi
-  if command -v sha256sum >/dev/null 2>&1; then
-    ACTUAL="$(sha256sum "$TMP_BIN" | awk '{print tolower($1)}')"
-  else
-    ACTUAL="$(shasum -a 256 "$TMP_BIN" | awk '{print tolower($1)}')"
-  fi
-  if [ "$ACTUAL" != "$EXPECTED" ]; then
-    echo "[오류] SHA-256 무결성 검증 실패 (기대: $EXPECTED, 실제: $ACTUAL)" >&2
-    exit 1
-  fi
-  echo "[PII Agent Guard] SHA-256 무결성 검증 통과"
+if ! curl -fsSL "$SUM_URL" -o "${TMP_DIR}/SHA256SUMS.txt"; then
+  echo "[오류] 체크섬 파일을 받지 못해 내려받은 파일을 검증할 수 없습니다. 설치를 중단합니다." >&2
+  exit 1
 fi
+EXPECTED="$(grep -E "[[:space:]]\*?${ASSET_NAME}$" "${TMP_DIR}/SHA256SUMS.txt" | awk '{print tolower($1)}' | head -n1 || true)"
+if [ -z "$EXPECTED" ]; then
+  echo "[오류] SHA256SUMS.txt에서 ${ASSET_NAME} 체크섬을 찾지 못했습니다." >&2
+  exit 1
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL="$(sha256sum "$TMP_BIN" | awk '{print tolower($1)}')"
+else
+  ACTUAL="$(shasum -a 256 "$TMP_BIN" | awk '{print tolower($1)}')"
+fi
+if [ "$ACTUAL" != "$EXPECTED" ]; then
+  echo "[오류] SHA-256 무결성 검증 실패 (기대: $EXPECTED, 실제: $ACTUAL)" >&2
+  exit 1
+fi
+echo "[PII Agent Guard] SHA-256 무결성 검증 통과"
 
 TARGET_BIN="${INSTALL_DIR}/pii-guard"
 if [ -x "$TARGET_BIN" ]; then

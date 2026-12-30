@@ -5,12 +5,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { spawn, spawnSync } from 'node:child_process';
 
 // 격리된 임시 홈/설정 경로 사용 (실제 PC 설정에 영향 없음)
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pii-guard-unit-'));
 process.env.PII_GUARD_HOME = path.join(tmpRoot, 'data');
 process.env.PII_GUARD_CERT_DIR = path.join(tmpRoot, 'certs');
 process.env.PII_GUARD_USER_HOME = path.join(tmpRoot, 'userhome');
+// 시험을 돌리는 PC의 환경변수·로그인 자동 실행·실행 중인 위젯을 건드리지 않는다.
+process.env.PII_GUARD_SKIP_SYS_ENV = '1';
 fs.mkdirSync(process.env.PII_GUARD_USER_HOME, { recursive: true });
 
 const { scanText, scanFile } = await import('../src/engine.mjs');
@@ -20,19 +23,27 @@ const {
   setMode,
   addAlwaysBlock,
   addException,
+  todayKey,
 } = await import('../src/policy.mjs');
-const { decompressBody, extractInspectableContent, isInferencePath } = await import('../src/parser.mjs');
+const { decompressBody, extractInspectableContent, isInferencePath, maskInspectableContent, splitMeta } = await import('../src/parser.mjs');
 const { evaluateHook } = await import('../src/hook.mjs');
 const {
   computeEnvRestorePlan,
   detectInstalledEnvironment,
   initAll,
+  installClaudeConfig,
   installLoginAutoStart,
+  installShellAutoStart,
+  installShims,
   installUnixShellEnv,
+  readWindowsUserEnvMap,
   runDoctor,
   uninstallAll,
+  uninstallClaudeConfig,
   uninstallLoginAutoStart,
+  uninstallShellAutoStart,
   uninstallUnixShellEnv,
+  writeWindowsUserEnvChanges,
 } = await import('../src/installer.mjs');
 const { getPaths } = await import('../src/paths.mjs');
 
@@ -190,7 +201,6 @@ await test('설치기 비파괴적 병합: 기존 Herdr 상태 훅 보존 및 un
 });
 
 await test('다중 IDE 네이티브 상태바 확장 · 맞춤 프로필 선택 · widget-dock.json 동기화', async () => {
-  process.env.PII_GUARD_SKIP_SYS_ENV = '1';
   const paths = getPaths();
   const ideExtRoots = [
     path.join(paths.userHome, '.vscode', 'extensions'),
@@ -266,7 +276,6 @@ await test('다중 IDE 네이티브 상태바 확장 · 맞춤 프로필 선택 
     const extList = JSON.parse(fs.readFileSync(path.join(dir, 'extensions.json'), 'utf8'));
     assert.equal(extList.length, 0, `${dir}에서 확장 제거 필요`);
   }
-  delete process.env.PII_GUARD_SKIP_SYS_ENV;
 });
 
 await test('환경변수 스냅샷 정밀 원복: 다른 로컬 프록시·기존 CA·사용자 변경·PATH 순서 보존', () => {
@@ -320,7 +329,6 @@ await test('환경변수 스냅샷 정밀 원복: 다른 로컬 프록시·기�
 });
 
 await test('macOS · Linux 셸 프로필(~/.zshrc·~/.bashrc) 및 로그인 자동실행(LaunchAgent·XDG) 생성/제거', () => {
-  process.env.PII_GUARD_SKIP_SYS_ENV = '1';
   const paths = getPaths();
   const zshrc = path.join(paths.userHome, '.zshrc');
   fs.writeFileSync(zshrc, '# 기존 사용자 설정\nexport EDITOR=vim\n', 'utf8');
@@ -366,8 +374,206 @@ await test('macOS · Linux 셸 프로필(~/.zshrc·~/.bashrc) 및 로그인 자�
   assert.ok(fs.readFileSync(desktop, 'utf8').includes('[Desktop Entry]'));
   assert.equal(uninstallLoginAutoStart(paths, 'linux'), true);
   assert.equal(fs.existsSync(desktop), false);
-  delete process.env.PII_GUARD_SKIP_SYS_ENV;
+
+  // Ubuntu처럼 ~/.profile이 ~/.bashrc를 다시 부르는 환경에서 상태 안내가 두 번 나오지 않아야 함
+  fs.rmSync(zshrc, { force: true });
+  for (const name of ['.bashrc', '.profile']) fs.writeFileSync(path.join(paths.userHome, name), '# 기존\n');
+  installUnixShellEnv(paths, 'http://127.0.0.1:18765', fakeCa, {}, 'linux');
+  const count = (name) => fs.readFileSync(path.join(paths.userHome, name), 'utf8').split(' ensure').length - 1;
+  assert.deepEqual([count('.bashrc'), count('.profile')], [1, 0]);
+  assert.ok(fs.readFileSync(path.join(paths.userHome, '.profile'), 'utf8').includes('HTTPS_PROXY='));
+  uninstallUnixShellEnv(paths);
+  for (const name of ['.bashrc', '.profile']) {
+    assert.equal(fs.readFileSync(path.join(paths.userHome, name), 'utf8'), '# 기존\n');
+    fs.rmSync(path.join(paths.userHome, name));
+  }
 });
+
+const PII = '김민수 씨 010-2345-6789';
+
+await test('자동 메타 안팎의 사용자 자료(@파일 첨부·작업 중 메시지·메타 뒤의 글)는 빠짐없이 가림', async () => {
+  setMode('welfare');
+  setAction('mask');
+  const st = loadPolicy();
+  const run = async (content) => {
+    const body = JSON.stringify({ messages: [{ role: 'user', content }] });
+    const { texts } = extractInspectableContent(body);
+    const masked = await maskInspectableContent(body, async (chunk) => {
+      const r = await scanText(chunk, st);
+      return { changed: r.blocked, masked: r.masked };
+    });
+    return { found: texts.some((t) => t.includes('김민수')), output: JSON.parse(masked.output).messages[0].content, raw: masked.output };
+  };
+  const reminder = (text) => `<system-reminder>\n${text}\n</system-reminder>`;
+  const leaks = {
+    '메타 뒤에 이어진 글': `${reminder('오늘 날짜 안내')}\n${PII} 정리해줘`,
+    '여러 메타 뒤의 글': `<environment_context>\n<cwd>C:/a</cwd>\n</environment_context>\n${reminder('안내')}\n${PII}`,
+    '@파일 첨부': reminder(`Result of calling the Read tool:\n1\t성명,연락처\n2\t${PII}`),
+    '줄 번호가 붙은 파일 내용': reminder(`Note: 상담.csv\n   12→${PII}`),
+    '작업 중에 보낸 메시지': reminder(`The user sent a new message while you were working:\n${PII}`),
+    '닫히지 않은 태그': `<system-reminder>${PII}`,
+    'AGENTS.md 뒤의 글': `# AGENTS.md instructions\n<INSTRUCTIONS>지침</INSTRUCTIONS>\n${PII}`,
+  };
+  for (const [name, content] of Object.entries(leaks)) {
+    const res = await run(content);
+    assert.ok(res.found, `${name}: 차단 모드 검사 대상에 들어가야 함`);
+    assert.ok(!res.raw.includes('김민수') && !res.raw.includes('010-2345-6789'), `${name}: 원문이 남으면 안 됨`);
+  }
+  // 매 요청에 붙는 지침·문맥은 그대로 둔다(가리면 지침이 훼손되고, 차단 모드에서는 모든 요청이 막힘)
+  const context = reminder(`As you answer the user's questions, you can use the following context:\n# claudeMd\n1\t담당 ${PII}`);
+  const kept = await run(`${context}\n오늘 할 일 알려줘`);
+  assert.equal(kept.found, false);
+  assert.equal(kept.output, `${context}\n오늘 할 일 알려줘`);
+  // 나눈 조각을 이으면 원문과 같아야 함
+  for (const text of ['', '  ', '글', ...Object.values(leaks)]) assert.equal(splitMeta(text).map((p) => p.text).join(''), text);
+});
+
+await test('가림전송 모드: 프록시를 거치지 않는 앱에서는 훅이 직접 차단', async () => {
+  setAction('mask');
+  const st = loadPolicy();
+  const saved = Object.fromEntries(['HTTPS_PROXY', 'https_proxy'].map((k) => [k, process.env[k]]));
+  const ask = (agent) => evaluateHook(agent, { hookEventName: 'UserPromptSubmit', prompt: PII }, st);
+  try {
+    for (const k of Object.keys(saved)) delete process.env[k];
+    assert.equal((await ask('codex')).blocked, true);
+    assert.equal((await ask('claude')).blocked, true);
+    process.env.HTTPS_PROXY = 'http://127.0.0.1:4000';
+    assert.equal((await ask('codex')).blocked, true, '다른 로컬 프록시는 이 제품이 아님');
+    process.env.HTTPS_PROXY = `http://127.0.0.1:${st.prefs.proxyPort}`;
+    assert.equal((await ask('codex')).blocked, false, '프록시가 가리므로 통과');
+    assert.equal((await ask('claude')).blocked, false);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+await test('settings.json: 확장자 없는 실행본의 훅도 중복 없이 제거하고, 설치 전 env 값을 되돌림', () => {
+  const paths = getPaths();
+  fs.mkdirSync(path.dirname(paths.claudeSettings), { recursive: true });
+  const unixHook = { hooks: [{ type: 'command', command: '"/home/u/.local/bin/pii-guard" hook --agent claude' }] };
+  const otherHook = { hooks: [{ type: 'command', command: 'notify --name my-pii-guard-notes' }] };
+  const before = { HTTPS_PROXY: 'http://corp-proxy.local:8080', NODE_EXTRA_CA_CERTS: '/corp/root.pem', FOO: '1' };
+  fs.writeFileSync(paths.claudeSettings, JSON.stringify({ hooks: { UserPromptSubmit: [unixHook, otherHook] }, env: before }));
+  const ca = { caCertFile: paths.caCertFile, caBundleFile: paths.caBundleFile };
+  // 포트를 바꿔 두 번 적용해도 처음 값만 원본으로 남아야 함
+  installClaudeConfig(paths, 'http://127.0.0.1:19001', ca);
+  installClaudeConfig(paths, 'http://127.0.0.1:19002', ca);
+  const applied = JSON.parse(fs.readFileSync(paths.claudeSettings, 'utf8'));
+  assert.equal(applied.hooks.UserPromptSubmit.length, 2, '우리 훅 1개 + 다른 훅 1개');
+  assert.equal(applied.env.HTTPS_PROXY, 'http://127.0.0.1:19002');
+  uninstallClaudeConfig(paths);
+  const after = JSON.parse(fs.readFileSync(paths.claudeSettings, 'utf8'));
+  assert.deepEqual(after.hooks.UserPromptSubmit, [otherHook]);
+  assert.deepEqual(after.env, before);
+});
+
+await test('재부팅 뒤 남은 PID를 다른 프로그램이 쓰고 있으면 종료하지 않음', async () => {
+  const { stopDaemon } = await import('../src/daemon.mjs');
+  const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  let exited = false;
+  other.on('exit', () => { exited = true; });
+  const { runtimeFile } = getPaths();
+  fs.mkdirSync(path.dirname(runtimeFile), { recursive: true });
+  fs.writeFileSync(runtimeFile, JSON.stringify({ pid: other.pid, port: 1, controlToken: 'x' }));
+  try {
+    const res = await stopDaemon();
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(res.stopped, false);
+    assert.equal(exited, false, '무관한 프로세스를 종료하면 안 됨');
+    assert.equal(fs.existsSync(runtimeFile), false);
+  } finally {
+    other.kill();
+  }
+});
+
+await test('통계 날짜는 PC 시각을 따름', () => {
+  assert.equal(todayKey(new Date(2026, 11, 30, 8, 30)), '2026-12-30');
+  assert.equal(todayKey(new Date(2026, 0, 2, 0, 1)), '2026-01-02');
+});
+
+if (process.platform === 'win32') {
+  await test('Windows: 한글 폴더의 래퍼가 원본을 한 번만 부르고 인수·입력·종료 코드를 그대로 전달', () => {
+    const paths = { ...getPaths(), shimsDir: path.join(tmpRoot, '홍길동', 'shims') };
+    installShims(paths, 'http://127.0.0.1:1', { caCertFile: 'C:\\c\\ca.pem', caBundleFile: 'C:\\c\\b.pem' }, ['claude']);
+    const real = path.join(tmpRoot, '홍길동', 'real');
+    fs.mkdirSync(real, { recursive: true });
+    fs.writeFileSync(path.join(real, 'claude.cmd'), '@echo off\r\necho ARG=%1\r\necho PROXY=%HTTPS_PROXY%\r\nfindstr "^"\r\nexit /b 3\r\n');
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toLowerCase() !== 'path'));
+    env.Path = [paths.shimsDir, real, path.join(process.env.SystemRoot, 'System32'), path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0')].join(';');
+    const opt = { env, encoding: 'latin1', cwd: process.env.SystemRoot, timeout: 20000, input: 'STDIN-OK\r\n' };
+    const cmd = spawnSync('cmd.exe', ['/d', '/s', '/c', '"claude "50%^ A""'], { ...opt, windowsVerbatimArguments: true });
+    assert.equal(cmd.status, 3, `cmd 종료 코드 ${cmd.status} ${cmd.error?.code || ''} ${cmd.stderr}`);
+    assert.equal(cmd.stdout.split('ARG=').length - 1, 1, '원본은 한 번만 실행');
+    assert.ok(cmd.stdout.includes('ARG="50%^ A"') && cmd.stdout.includes('PROXY=http://127.0.0.1:1') && cmd.stdout.includes('STDIN-OK'), cmd.stdout);
+    const ps = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', "'PIPE-OK' | claude A; exit $LASTEXITCODE"], opt);
+    assert.equal(ps.status, 3, `ps 종료 코드 ${ps.status} ${ps.stderr}`);
+    assert.ok(ps.stdout.includes('ARG=A') && ps.stdout.includes('PIPE-OK'), ps.stdout);
+  });
+
+  await test('Windows: 한글이 든 PATH와 %변수% 표현, 값 종류를 그대로 보존', () => {
+    // 실제 사용자 환경변수 대신 시험용 레지스트리 키를 쓴다.
+    const regKey = `HKCU:\\Software\\pii-agent-guard-test-${process.pid}`;
+    const ps = (script) => spawnSync('powershell', ['-NoProfile', '-Command', script], { encoding: 'utf8' });
+    const value = "C:\\Users\\홍길동\\bin;%USERPROFILE%\\AppData\\Local\\Microsoft\\WindowsApps;D:\\It's\\뷁";
+    ps(`New-Item -Path '${regKey}' -Force | Out-Null`);
+    try {
+      writeWindowsUserEnvChanges({ Path: value, HTTP_PROXY: 'http://127.0.0.1:1' }, { regKey });
+      const read = readWindowsUserEnvMap(regKey);
+      assert.equal(read.Path, value);
+      assert.equal(read.PathKind, 'ExpandString');
+      assert.equal(read.HTTP_PROXY, 'http://127.0.0.1:1');
+      assert.equal(read.NO_PROXY, null);
+      writeWindowsUserEnvChanges({ Path: read.Path, HTTP_PROXY: null }, { regKey, pathKind: read.PathKind });
+      const again = readWindowsUserEnvMap(regKey);
+      assert.deepEqual([again.Path, again.PathKind, again.HTTP_PROXY], [value, 'ExpandString', null]);
+    } finally {
+      ps(`Remove-Item -Path '${regKey}' -Recurse -Force`);
+    }
+  });
+
+  await test('Windows: PowerShell 프로필은 CP949·UTF-16이어도 원래 바이트를 보존', () => {
+    const paths = { ...getPaths(), userHome: path.join(tmpRoot, '프로필'), shimsDir: path.join(tmpRoot, '홍길동', 'shims') };
+    const [prof, other] = ['WindowsPowerShell', 'PowerShell'].map((d) => path.join(paths.userHome, 'Documents', d, 'Microsoft.PowerShell_profile.ps1'));
+    const samples = [
+      Buffer.from([0x23, 0x20, 0xc7, 0xd1, 0xb1, 0xdb, 0x0d, 0x0a]), // CP949 "# 한글"
+      Buffer.from([0x23, 0x20, 0xb0, 0xa0, 0x0d, 0x0a]), // 마지막 바이트가 0xA0
+      Buffer.from('\uFEFF# 한글\r\n', 'utf8'),
+      Buffer.from('\uFEFF# 한글\r\n', 'utf16le'),
+    ];
+    for (const original of samples) {
+      fs.mkdirSync(path.dirname(prof), { recursive: true });
+      fs.writeFileSync(prof, original);
+      installShellAutoStart(paths);
+      installShellAutoStart(paths);
+      const installed = fs.readFileSync(prof);
+      assert.ok(installed.subarray(0, original.length).equals(original), '원래 내용은 그대로 앞에 남아야 함');
+      const text = installed.toString(installed[0] === 0xff ? 'utf16le' : 'latin1');
+      assert.equal(text.split('# >>> pii-agent-guard >>>').length - 1, 1, '블록은 하나만');
+      const parsed = spawnSync('powershell', ['-NoProfile', '-Command', "$e=$null;$t=$null;[void][Management.Automation.Language.Parser]::ParseFile($env:PROF,[ref]$t,[ref]$e);$e.Count"], { encoding: 'utf8', env: { ...process.env, PROF: prof } });
+      assert.equal(parsed.stdout.trim(), '0', '프로필 구문 오류가 없어야 함');
+      uninstallShellAutoStart(paths);
+      assert.ok(fs.readFileSync(prof).equals(original), '제거하면 원래 바이트와 같아야 함');
+      assert.equal(fs.existsSync(other), false, '설치 전에 없던 프로필은 남기지 않음');
+    }
+    // 한글 경로가 블록 안에서 올바르게 풀리는지 확인
+    installShellAutoStart(paths);
+    const line = fs.readFileSync(other, 'latin1').split(/\r?\n/).find((l) => l.includes('$__piiShims ='));
+    assert.ok(/^[\x20-\x7e]+$/.test(line), '블록은 ASCII만 써야 함');
+    const shown = spawnSync('powershell', ['-NoProfile', '-Command', `[Console]::OutputEncoding=[Text.Encoding]::UTF8; ${line.trim()}; $__piiShims`], { encoding: 'utf8' });
+    assert.equal(shown.stdout.trim(), paths.shimsDir);
+    uninstallShellAutoStart(paths);
+  });
+
+  await test('Windows: install.ps1은 irm | iex로 해석되고 BOM이 없어야 함', () => {
+    const file = path.resolve(import.meta.dirname, '..', 'installer', 'install.ps1');
+    assert.notEqual(fs.readFileSync(file)[0], 0xef);
+    const r = spawnSync('powershell', ['-NoProfile', '-Command', "$s=[IO.File]::ReadAllText($env:F,[Text.Encoding]::UTF8);$e=$null;$t=$null;$a=[Management.Automation.Language.Parser]::ParseInput($s,[ref]$t,[ref]$e);\"$($e.Count) $($a.ParamBlock.Parameters.Count)\""], { encoding: 'utf8', env: { ...process.env, F: file } });
+    assert.equal(r.stdout.trim(), '0 11');
+  });
+}
 
 await test('실시간 업데이터: 모의 GitHub Releases SHA-256 검증 교체 및 변조 차단', async () => {
   const http = await import('node:http');
@@ -382,6 +588,7 @@ await test('실시간 업데이터: 모의 GitHub Releases SHA-256 검증 교체
   const fakeNewBin = Buffer.from('FAKE_NEW_EXE_v9_9_9');
   const goodHash = sha256Buffer(fakeNewBin);
   let serveBadHash = false;
+  let omitSums = false;
 
   const mockGh = http.createServer((req, res) => {
     const port = mockGh.address().port;
@@ -392,7 +599,7 @@ await test('실시간 업데이터: 모의 GitHub Releases SHA-256 검증 교체
         html_url: `http://127.0.0.1:${port}/release`,
         assets: [
           { name: binName, browser_download_url: `http://127.0.0.1:${port}/${binName}`, size: fakeNewBin.length },
-          { name: 'SHA256SUMS.txt', browser_download_url: `http://127.0.0.1:${port}/SHA256SUMS.txt` },
+          ...(omitSums ? [] : [{ name: 'SHA256SUMS.txt', browser_download_url: `http://127.0.0.1:${port}/SHA256SUMS.txt` }]),
         ],
       }));
       return;
@@ -427,12 +634,19 @@ await test('실시간 업데이터: 모의 GitHub Releases SHA-256 검증 교체
     await assert.rejects(() => applyUpdate({ apiUrl, targetExe: fakeTarget, skipRestart: true }), /SHA-256 무결성 검증 실패/);
     assert.equal(fs.readFileSync(fakeTarget, 'utf8'), 'OLD_EXE_v0_2_0', '검증 실패 시 원본 보존');
 
-    // 정상 체크섬은 원자적 교체 성공
+    // 체크섬 파일이 없는 릴리스도 교체하지 않아야 함
     serveBadHash = false;
+    omitSums = true;
+    await assert.rejects(() => applyUpdate({ apiUrl, targetExe: fakeTarget, skipRestart: true }), /SHA256SUMS\.txt가 없어/);
+    assert.equal(fs.readFileSync(fakeTarget, 'utf8'), 'OLD_EXE_v0_2_0');
+    omitSums = false;
+
+    // 정상 체크섬은 원자적 교체 성공
     const res = await applyUpdate({ apiUrl, targetExe: fakeTarget, skipRestart: true });
     assert.equal(res.updated, true);
     assert.equal(fs.readFileSync(fakeTarget, 'utf8'), 'FAKE_NEW_EXE_v9_9_9');
     assert.equal(fs.readFileSync(`${fakeTarget}.old`, 'utf8'), 'OLD_EXE_v0_2_0');
+    assert.equal(fs.existsSync(`${fakeTarget}.new`), false);
   } finally {
     mockGh.close();
   }

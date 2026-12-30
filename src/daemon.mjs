@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { PACKAGE_ROOT, getPaths } from './paths.mjs';
 import { getSelfInvoke } from './runtime.mjs';
 import { startProxyServer } from './proxy.mjs';
@@ -117,7 +117,8 @@ export async function startDaemon({ port } = {}) {
   const args = [...invoke.prefixArgs, 'start', '--foreground', '--quiet'];
   if (port) args.push('--port', String(port));
 
-  if (process.platform === 'win32') {
+  // WMI로 띄운 프로세스는 이 프로세스의 환경변수를 물려받지 않으므로, 폴더를 따로 지정한 실행에서는 직접 띄운다.
+  if (process.platform === 'win32' && !process.env.PII_GUARD_HOME) {
     const cmdLine = `"${invoke.bin}" ${args.map((a) => `"${a}"`).join(' ')}`;
     try {
       const psCmd = `$si = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly; Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '${cmdLine.replace(/'/g, "''")}'; ProcessStartupInformation = $si } | Out-Null`;
@@ -154,6 +155,20 @@ function isPidAlive(pid) {
   }
 }
 
+/**
+ * 그 PID가 정말 이 제품의 프록시인지 명령줄로 확인한다.
+ * 재부팅 뒤에는 runtime.json에 남은 PID를 다른 프로그램이 쓰고 있을 수 있어, 확인 없이 종료하면 안 된다.
+ */
+export function isGuardDaemonProcess(pid) {
+  const id = Number(pid);
+  if (!Number.isInteger(id) || id <= 0) return false;
+  const res = process.platform === 'win32'
+    ? spawnSync('powershell', ['-NoProfile', '-Command', `(Get-CimInstance Win32_Process -Filter 'ProcessId=${id}').CommandLine`], { encoding: 'utf8', timeout: 8000, windowsHide: true })
+    : spawnSync('ps', ['-p', String(id), '-o', 'command='], { encoding: 'utf8', timeout: 5000 });
+  const line = String(res.stdout || '');
+  return /pii-guard/i.test(line) && line.includes('--foreground');
+}
+
 async function waitForDaemonExit(pid, port, timeoutMs = 2500) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -178,7 +193,7 @@ export async function stopDaemon() {
   if (!current.running) {
     // 런타임 파일에 남은 stale PID가 여전히 소켓을 쥐고 있을 수 있으므로 확인 후 정리
     const stalePid = current.stale?.pid;
-    if (stalePid && isPidAlive(stalePid)) {
+    if (stalePid && isPidAlive(stalePid) && isGuardDaemonProcess(stalePid)) {
       try { process.kill(stalePid); } catch {}
       const exited = await waitForDaemonExit(stalePid, current.stale?.port, 1500);
       if (!exited) {
@@ -196,7 +211,7 @@ export async function stopDaemon() {
   }
 
   let exited = await waitForDaemonExit(current.pid, current.port, 2000);
-  if (!exited && isPidAlive(current.pid)) {
+  if (!exited && isPidAlive(current.pid) && (current.health?.pid === current.pid || isGuardDaemonProcess(current.pid))) {
     try { process.kill(current.pid); } catch {}
     exited = await waitForDaemonExit(current.pid, current.port, 1500);
   }

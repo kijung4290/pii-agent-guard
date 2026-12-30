@@ -16,10 +16,11 @@ import {
   setAction,
   setEnabled,
   setMode,
+  todayKey,
 } from '../src/policy.mjs';
 import { launchWidget } from '../src/widget.mjs';
 import { runTuiBar } from '../src/tui-bar.mjs';
-import { APP_VERSION } from '../src/runtime.mjs';
+import { APP_VERSION, isStandaloneExe } from '../src/runtime.mjs';
 import { applyUpdate, checkForUpdate, cleanupOldBinary } from '../src/updater.mjs';
 import { detectInstalledEnvironment, initAll, runDoctor, uninstallAll } from '../src/installer.mjs';
 import { getPaths } from '../src/paths.mjs';
@@ -394,8 +395,7 @@ async function main() {
       const st = await getDaemonStatus();
       const policy = loadPolicy();
       const stats = readStats();
-      const today = new Date().toISOString().slice(0, 10);
-      const todayStat = stats.days?.[today];
+      const todayStat = stats.days?.[todayKey()];
       const enabled = policy.prefs.enabled !== false;
       const actionLabel = (policy.prefs.action || 'mask') === 'mask' ? '가림전송 (mask)' : '전송차단 (block)';
       console.log(`보호 상태: ${enabled ? '켜짐 (활성화)' : '꺼짐 (일시 중지 — 검사 안 함)'}`);
@@ -543,6 +543,9 @@ async function main() {
         console.log('[안내] --keep-user-env 옵션으로 Windows 사용자 환경변수(PATH·HTTPS_PROXY 등)와 로그인 자동 실행은 남겨 두었습니다.');
       } else if (res.userEnv?.skipped?.length) {
         console.log(`[안내] 사용자가 변경했거나 다른 프로그램의 환경변수는 보존했습니다: ${res.userEnv.skipped.join(', ')}`);
+      }
+      if (process.platform !== 'win32' && isStandaloneExe()) {
+        console.log(`[안내] 실행 파일은 남아 있습니다. 필요 없으면 지워 주세요: rm "${process.execPath}"`);
       }
       if (res.runningApps?.length) {
         console.log('\n[중요 — 실행 중인 앱 재시작 안내]');

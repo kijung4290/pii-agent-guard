@@ -1,4 +1,5 @@
-﻿# PII Agent Guard Windows 원클릭 설치기
+# PII Agent Guard Windows 원클릭 설치기
+# 이 파일에는 BOM을 넣지 않는다. irm | iex 로 실행하면 BOM이 첫 글자로 남아 구문 오류가 난다.
 # 기본 설치 (현재 PC 환경 자동 감지):
 #   irm https://raw.githubusercontent.com/kijung4290/pii-agent-guard/main/installer/install.ps1 | iex
 #
@@ -19,41 +20,44 @@ param(
   [switch]$Custom
 )
 
+# iex는 현재 창에서 바로 실행되므로, 아래 설정이 사용자의 PowerShell 창에 남지 않게 별도 범위에서 실행한다.
+& {
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 Write-Host '[PII Agent Guard] 최신 GitHub 릴리스를 확인하는 중...' -ForegroundColor Cyan
-$apiUrl = "https://api.github.com/repos/$Repo/releases/latest"
-$release = Invoke-RestMethod -Uri $apiUrl -Headers @{ 'User-Agent' = 'pii-agent-guard-installer' }
-$tag = $release.tag_name
-$exeAsset = $release.assets | Where-Object { $_.name -eq 'pii-guard.exe' } | Select-Object -First 1
-$sumAsset = $release.assets | Where-Object { $_.name -eq 'SHA256SUMS.txt' } | Select-Object -First 1
-
-if (-not $exeAsset) {
-  throw "릴리스($tag)에서 pii-guard.exe 파일을 찾지 못했습니다."
-}
+# GitHub API는 같은 인터넷 주소에서 1시간에 60번까지만 조회할 수 있어, 최신 릴리스 페이지의 이동 주소로 버전을 확인한다.
+$latest = (Invoke-WebRequest -Uri "https://github.com/$Repo/releases/latest" -UseBasicParsing).BaseResponse
+$latestUri = if ($latest.ResponseUri) { $latest.ResponseUri } else { $latest.RequestMessage.RequestUri }
+$tag = $latestUri.Segments[-1]
+if ($tag -notmatch '^v\d') { throw '최신 릴리스 버전을 확인하지 못했습니다.' }
+$downloadUrl = "https://github.com/$Repo/releases/download/$tag"
 
 $installDir = Join-Path $env:LOCALAPPDATA 'Programs\PII Agent Guard'
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
 $tmpExe = Join-Path $env:TEMP ("pii-guard-" + [Guid]::NewGuid().ToString('N') + '.exe')
+$tmpSum = "$tmpExe.sha256"
 
 Write-Host "[PII Agent Guard] $tag 다운로드 중..." -ForegroundColor Cyan
-Invoke-WebRequest -Uri $exeAsset.browser_download_url -OutFile $tmpExe -UseBasicParsing
-
-if ($sumAsset) {
-  $sumText = (Invoke-WebRequest -Uri $sumAsset.browser_download_url -UseBasicParsing).Content
+try {
+  Invoke-WebRequest -Uri "$downloadUrl/pii-guard.exe" -OutFile $tmpExe -UseBasicParsing
+  # .Content는 이 파일을 바이트 배열로 돌려주므로 파일로 받아 읽는다.
+  Invoke-WebRequest -Uri "$downloadUrl/SHA256SUMS.txt" -OutFile $tmpSum -UseBasicParsing
   $expected = $null
-  foreach ($line in ($sumText -split "`r?`n")) {
+  foreach ($line in (Get-Content -LiteralPath $tmpSum)) {
     if ($line -match '^([a-fA-F0-9]{64})\s+\*?pii-guard\.exe$') { $expected = $Matches[1].ToLower() }
   }
   if (-not $expected) { throw 'SHA256SUMS.txt에서 pii-guard.exe 해시를 찾지 못했습니다.' }
-  $actual = (Get-FileHash -Path $tmpExe -Algorithm SHA256).Hash.ToLower()
-  if ($actual -ne $expected) {
-    Remove-Item -Path $tmpExe -Force -ErrorAction SilentlyContinue
-    throw "SHA-256 검증 실패 (기대: $expected, 실제: $actual)"
-  }
-  Write-Host '[PII Agent Guard] SHA-256 무결성 검증 통과' -ForegroundColor Green
+  $actual = (Get-FileHash -LiteralPath $tmpExe -Algorithm SHA256).Hash.ToLower()
+  if ($actual -ne $expected) { throw "SHA-256 검증 실패 (기대: $expected, 실제: $actual)" }
+} catch {
+  Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue
+  throw
+} finally {
+  Remove-Item -LiteralPath $tmpSum -Force -ErrorAction SilentlyContinue
 }
+Write-Host '[PII Agent Guard] SHA-256 무결성 검증 통과' -ForegroundColor Green
 
 $targetExe = Join-Path $installDir 'pii-guard.exe'
 if (Test-Path $targetExe) {
@@ -88,3 +92,4 @@ if ($Custom) {
 Write-Host "`n[설치 완료] PII Agent Guard $tag 이(가) 설치되었습니다." -ForegroundColor Green
 Write-Host '사용 환경·환경변수·하단 바 스타일을 직접 조정하려면: pii-guard setup' -ForegroundColor Cyan
 Write-Host '이미 열려 있던 VS Code · Antigravity IDE · Herdr · Orca · 터미널을 한 번 재시작해 주세요.' -ForegroundColor Yellow
+}

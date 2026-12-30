@@ -71,11 +71,9 @@ function hookCommandFor(agent, paths) {
 
 function isOurHookEntry(entry) {
   if (!entry || typeof entry !== 'object') return false;
-  const match = (s) => typeof s === 'string' && (
-    s.includes('pii-guard.mjs')
-    || s.includes('pii-guard-entry.mjs')
-    || s.includes('pii-guard.exe')
-  );
+  // macOS·Linux 단독 실행본은 확장자 없이 "~/.local/bin/pii-guard" hook --agent … 형태로 등록된다.
+  const match = (s) => typeof s === 'string'
+    && /pii-guard(?:-entry)?(?:\.(?:mjs|exe)|["']?\s+hook\s+--agent\b)/i.test(s);
   if (match(entry.command)) return true;
   if (Array.isArray(entry.hooks)) {
     return entry.hooks.some((h) => match(h?.command));
@@ -96,6 +94,23 @@ function removeOurHooks(list) {
   return list.filter((e) => !isOurHookEntry(e));
 }
 
+function getClaudeEnvFile(paths) {
+  return path.join(paths.dataDir, 'claude-env-snapshot.json');
+}
+
+/** settings.json의 env 값이 이 제품이 넣은 것인지 판별한다. */
+function isGuardEnvValue(paths, key, value, applied = {}) {
+  if (!value) return false;
+  if (value === applied[key]) return true;
+  const guardProxy = `http://127.0.0.1:${loadPolicy().prefs?.proxyPort || 18765}`;
+  return value === guardProxy
+    || value === readEnvSnapshot(paths)?.applied?.HTTPS_PROXY
+    || value === NO_PROXY_VALUE
+    || value === paths.caCertFile
+    || value === paths.caBundleFile
+    || value.includes('pii-agent-guard');
+}
+
 export function installClaudeConfig(paths, proxyUrl, ca) {
   const data = readJsonSafe(paths.claudeSettings, {});
   const backup = backupFile(paths.claudeSettings, paths.backupDir);
@@ -112,12 +127,25 @@ export function installClaudeConfig(paths, proxyUrl, ca) {
   });
 
   if (!data.env || typeof data.env !== 'object') data.env = {};
-  data.env.HTTPS_PROXY = proxyUrl;
-  data.env.HTTP_PROXY = proxyUrl;
-  data.env.NO_PROXY = NO_PROXY_VALUE;
-  data.env.NODE_EXTRA_CA_CERTS = ca.caCertFile;
-  data.env.SSL_CERT_FILE = ca.caBundleFile;
-  data.env.CODEX_CA_CERTIFICATE = ca.caBundleFile;
+  const applied = {
+    HTTPS_PROXY: proxyUrl,
+    HTTP_PROXY: proxyUrl,
+    NO_PROXY: NO_PROXY_VALUE,
+    NODE_EXTRA_CA_CERTS: ca.caCertFile,
+    SSL_CERT_FILE: ca.caBundleFile,
+    CODEX_CA_CERTIFICATE: ca.caBundleFile,
+  };
+  // 사용자가 직접 넣어 둔 값(기관 프록시·인증서 등)은 제거할 때 되돌리도록 따로 적어 둔다.
+  const snapFile = getClaudeEnvFile(paths);
+  const snap = readJsonSafe(snapFile, {});
+  const original = { ...(snap.original || {}) };
+  for (const key of PROXY_ENV_KEYS) {
+    const current = String(data.env[key] ?? '');
+    if (current && !isGuardEnvValue(paths, key, current, snap.applied)) original[key] = current;
+  }
+  ensureDir(snapFile);
+  fs.writeFileSync(snapFile, JSON.stringify({ original, applied }, null, 2), { encoding: 'utf8', mode: 0o600 });
+  Object.assign(data.env, applied);
 
   ensureDir(paths.claudeSettings);
   fs.writeFileSync(paths.claudeSettings, JSON.stringify(data, null, 2), 'utf8');
@@ -141,24 +169,15 @@ export function uninstallClaudeConfig(paths) {
   }
 
   if (data.env && typeof data.env === 'object') {
-    const policy = loadPolicy();
-    const guardProxy = `http://127.0.0.1:${policy.prefs?.proxyPort || 18765}`;
-    const snap = readEnvSnapshot(paths);
-    const appliedProxy = snap?.applied?.HTTPS_PROXY || guardProxy;
+    const snap = readJsonSafe(getClaudeEnvFile(paths), {});
     for (const key of PROXY_ENV_KEYS) {
-      const val = String(data.env[key] || '');
-      const isOurs = val === guardProxy
-        || val === appliedProxy
-        || val === NO_PROXY_VALUE
-        || val === paths.caCertFile
-        || val === paths.caBundleFile
-        || val.includes('pii-agent-guard');
-      if (isOurs) {
-        delete data.env[key];
-      }
+      if (!isGuardEnvValue(paths, key, String(data.env[key] ?? ''), snap.applied)) continue;
+      if (snap.original?.[key]) data.env[key] = snap.original[key];
+      else delete data.env[key];
     }
     if (!Object.keys(data.env).length) delete data.env;
   }
+  if (fs.existsSync(getClaudeEnvFile(paths))) fs.unlinkSync(getClaudeEnvFile(paths));
 
   fs.writeFileSync(paths.claudeSettings, JSON.stringify(data, null, 2), 'utf8');
   return true;
@@ -366,6 +385,22 @@ export function detectInstalledEnvironment(paths = getPaths()) {
 }
 
 /**
+ * .cmd 파일에 적을 경로. cmd는 배치 파일을 시스템 코드페이지로 읽어 한글 경로가 깨지므로
+ * 사용자 폴더 부분을 환경변수로 바꿔 ASCII만 남긴다.
+ */
+function toCmdPath(target) {
+  const roots = [['LOCALAPPDATA', process.env.LOCALAPPDATA], ['USERPROFILE', process.env.USERPROFILE]];
+  for (const [name, root] of roots) {
+    if (root && target.toLowerCase().startsWith(`${root.toLowerCase()}\\`)) {
+      return `%${name}%${target.slice(root.length).replace(/%/g, '%%')}`;
+    }
+  }
+  return target.replace(/%/g, '%%');
+}
+
+const psQuote = (value) => `'${String(value).replace(/'/g, "''")}'`;
+
+/**
  * Herdr · Orca · Paseo 등 백그라운드 데몬이 셸 프로파일을 건너뛰고 에이전트를 실행해도
  * 반드시 로컬 DLP 프록시를 경유하도록 PATH 최상단 Shim 래퍼를 생성한다.
  */
@@ -385,16 +420,18 @@ export function installShims(paths, proxyUrl, ca, commands = ['claude', 'codex']
         `set "NODE_EXTRA_CA_CERTS=${ca.caCertFile}"`,
         `set "SSL_CERT_FILE=${ca.caBundleFile}"`,
         `set "CODEX_CA_CERTIFICATE=${ca.caBundleFile}"`,
-        `set "SHIM_DIR=${paths.shimsDir}"`,
-        `for /f "delims=" %%I in ('where ${name}.exe ${name}.cmd ${name}.bat 2^>nul') do (`,
-        '  echo %%~dpI | findstr /I /C:"%SHIM_DIR%" >nul',
-        '  if errorlevel 1 (',
-        '    call "%%I" %*',
-        '    exit /b %ERRORLEVEL%',
-        '  )',
+        'set "PII_GUARD_REAL="',
+        // 래퍼 폴더는 %~dp0로 비교한다. 경로를 글자로 적으면 한글 사용자 폴더에서 자기 자신을 끝없이 부른다.
+        `for /f "delims=" %%I in ('where $PATH:${name}.exe $PATH:${name}.cmd $PATH:${name}.bat 2^>nul') do (`,
+        '  if /I not "%%~dpI"=="%~dp0" if not defined PII_GUARD_REAL set "PII_GUARD_REAL=%%I"',
         ')',
-        `echo [PII Agent Guard] 원본 ${name} 실행 파일을 찾을 수 없습니다. 1>&2`,
-        'exit /b 127',
+        'if not defined PII_GUARD_REAL (',
+        `  echo [PII Agent Guard] ${name} was not found in PATH. 1>&2`,
+        '  exit /b 127',
+        ')',
+        // call을 쓰면 인수의 %와 ^가 한 번 더 해석되므로 바로 실행하고 종료 코드를 그대로 넘긴다.
+        '"%PII_GUARD_REAL%" %*',
+        'exit /b %ERRORLEVEL%',
         '',
       ].join('\r\n');
       fs.writeFileSync(shimCmd, cmdScript, 'utf8');
@@ -406,17 +443,17 @@ export function installShims(paths, proxyUrl, ca, commands = ['claude', 'codex']
         `$env:HTTPS_PROXY = '${proxyUrl}'`,
         `$env:HTTP_PROXY = '${proxyUrl}'`,
         `$env:NO_PROXY = '${NO_PROXY_VALUE}'`,
-        `$env:NODE_EXTRA_CA_CERTS = '${ca.caCertFile.replace(/'/g, "''")}'`,
-        `$env:SSL_CERT_FILE = '${ca.caBundleFile.replace(/'/g, "''")}'`,
-        `$env:CODEX_CA_CERTIFICATE = '${ca.caBundleFile.replace(/'/g, "''")}'`,
-        `$shimDir = '${paths.shimsDir.replace(/'/g, "''")}'`,
-        `$targets = @(where.exe ${name}.exe ${name}.cmd ${name}.bat 2>$null | Where-Object { $_ -and -not $_.ToLower().StartsWith($shimDir.ToLower()) })`,
-        `if ($targets.Count -eq 0) { [Console]::Error.WriteLine('[PII Agent Guard] 원본 ${name} 실행 파일을 찾을 수 없습니다.'); exit 127 }`,
-        `& $targets[0] @args`,
-        `exit $LASTEXITCODE`,
+        `$env:NODE_EXTRA_CA_CERTS = ${psQuote(ca.caCertFile)}`,
+        `$env:SSL_CERT_FILE = ${psQuote(ca.caBundleFile)}`,
+        `$env:CODEX_CA_CERTIFICATE = ${psQuote(ca.caBundleFile)}`,
+        `$target = Get-Command ${name}.exe, ${name}.cmd, ${name}.bat -CommandType Application -All -ErrorAction SilentlyContinue | Where-Object { (Split-Path $_.Source) -ne $PSScriptRoot } | Select-Object -First 1`,
+        `if (-not $target) { [Console]::Error.WriteLine('[PII Agent Guard] 원본 ${name} 실행 파일을 찾을 수 없습니다.'); exit 127 }`,
+        // 파이프로 받은 입력(예: Get-Content 글.txt | claude -p)도 원본에 그대로 넘긴다.
+        'if ($MyInvocation.ExpectingInput) { $input | & $target.Source @args } else { & $target.Source @args }',
+        'exit $LASTEXITCODE',
         '',
       ].join('\r\n');
-      fs.writeFileSync(shimPs1, psScript, 'utf8');
+      fs.writeFileSync(shimPs1, `\uFEFF${psScript}`, 'utf8');
       created.push(shimPs1);
     } else {
       const shimFile = path.join(paths.shimsDir, name);
@@ -444,14 +481,12 @@ export function installShims(paths, proxyUrl, ca, commands = ['claude', 'codex']
   if (process.platform === 'win32') {
     const cliCmd = path.join(paths.shimsDir, 'pii-guard.cmd');
     const cmdLine = invoke.prefixArgs.length
-      ? `"${invoke.bin}" "${invoke.prefixArgs[0]}" %*`
-      : `"${invoke.bin}" %*`;
+      ? `"${toCmdPath(invoke.bin)}" "${toCmdPath(invoke.prefixArgs[0])}" %*`
+      : `"${toCmdPath(invoke.bin)}" %*`;
     fs.writeFileSync(cliCmd, `@echo off\r\n${cmdLine}\r\n`, 'utf8');
 
     const cliPs1 = path.join(paths.shimsDir, 'pii-guard.ps1');
-    const psLine = invoke.prefixArgs.length
-      ? `& '${invoke.bin.replace(/'/g, "''")}' '${invoke.prefixArgs[0].replace(/'/g, "''")}' @args`
-      : `& '${invoke.bin.replace(/'/g, "''")}' @args`;
+    const psLine = `& ${[invoke.bin, ...invoke.prefixArgs].map(psQuote).join(' ')} @args`;
     fs.writeFileSync(cliPs1, `\uFEFF${psLine}\r\nexit $LASTEXITCODE\r\n`, 'utf8');
     created.push(cliCmd, cliPs1);
   } else {
@@ -534,27 +569,40 @@ export function computeEnvRestorePlan(currentEnv, snapshot, fallbackInfo = {}) {
   return { actions, nextPath, skipped };
 }
 
-function readWindowsUserEnvMap() {
+const WINDOWS_ENV_KEY = 'HKCU:\\Environment';
+
+/**
+ * 사용자 환경변수를 레지스트리에 적힌 그대로 읽는다.
+ * - 출력을 UTF-8로 고정한다. 한국어 Windows의 기본 출력(CP949)을 UTF-8로 읽으면 한글 경로가 깨진 채 다시 저장된다.
+ * - %USERPROFILE% 같은 표현을 풀지 않고, PATH의 값 종류(REG_EXPAND_SZ)도 함께 돌려준다.
+ */
+export function readWindowsUserEnvMap(regKey = WINDOWS_ENV_KEY) {
   const ps = [
-    `$keys = @('Path','HTTPS_PROXY','HTTP_PROXY','NO_PROXY','NODE_EXTRA_CA_CERTS','SSL_CERT_FILE','CODEX_CA_CERTIFICATE')`,
-    `$out = [ordered]@{}`,
-    `foreach ($k in $keys) { $out[$k] = [Environment]::GetEnvironmentVariable($k, 'User') }`,
-    `$out | ConvertTo-Json -Compress`,
+    '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)',
+    `$key = Get-Item -LiteralPath ${psQuote(regKey)}`,
+    '$out = [ordered]@{}',
+    `foreach ($k in @('Path',${PROXY_ENV_KEYS.map((k) => `'${k}'`).join(',')})) { $out[$k] = $key.GetValue($k, $null, 'DoNotExpandEnvironmentNames') }`,
+    `$out['PathKind'] = if ($null -ne $out['Path']) { [string]$key.GetValueKind('Path') } else { 'ExpandString' }`,
+    '$out | ConvertTo-Json -Compress',
   ].join('; ');
   const raw = execFileSync('powershell', ['-NoProfile', '-Command', ps], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   return raw ? JSON.parse(raw) : {};
 }
 
-function writeWindowsUserEnvChanges(changes) {
+export function writeWindowsUserEnvChanges(changes, { pathKind = 'ExpandString', regKey = WINDOWS_ENV_KEY } = {}) {
   const lines = [];
   for (const [k, v] of Object.entries(changes)) {
     if (v === null || v === undefined) {
-      lines.push(`[Environment]::SetEnvironmentVariable('${k}', $null, 'User')`);
+      lines.push(`Remove-ItemProperty -LiteralPath ${psQuote(regKey)} -Name '${k}' -ErrorAction SilentlyContinue`);
     } else {
-      lines.push(`[Environment]::SetEnvironmentVariable('${k}', '${String(v).replace(/'/g, "''")}', 'User')`);
+      const kind = k === 'Path' && pathKind !== 'String' ? 'ExpandString' : 'String';
+      lines.push(`New-ItemProperty -LiteralPath ${psQuote(regKey)} -Name '${k}' -Value ${psQuote(v)} -PropertyType ${kind} -Force | Out-Null`);
     }
   }
   if (!lines.length) return;
+  lines.unshift("$ErrorActionPreference = 'Stop'");
+  // 레지스트리에 직접 쓰면 실행 중인 탐색기에 알림이 가지 않는다. 없는 변수를 지우는 호출로 변경 알림만 한 번 보낸다.
+  if (regKey === WINDOWS_ENV_KEY) lines.push("[Environment]::SetEnvironmentVariable('PII_GUARD_ENV_SYNC', $null, 'User')");
   execFileSync('powershell', ['-NoProfile', '-Command', lines.join('; ')], { stdio: 'pipe' });
 }
 
@@ -598,12 +646,9 @@ export function applyWindowsUserEnv(paths, proxyUrl, ca, { addPath = true, setPr
   const changes = {};
   const curPath = typeof currentEnv.Path === 'string' ? currentEnv.Path : '';
   const parts = curPath ? curPath.split(';').filter((p) => p && p.toLowerCase() !== paths.shimsDir.toLowerCase()) : [];
-  if (addPath) {
-    changes.Path = [paths.shimsDir, ...parts].join(';');
-    snapshot.shimsDir = paths.shimsDir;
-  } else {
-    changes.Path = parts.join(';');
-  }
+  const nextPath = (addPath ? [paths.shimsDir, ...parts] : parts).join(';');
+  if (nextPath !== curPath) changes.Path = nextPath;
+  if (addPath) snapshot.shimsDir = paths.shimsDir;
 
   if (setProxyEnv) {
     for (const [k, v] of Object.entries(desiredProxyValues)) {
@@ -623,7 +668,7 @@ export function applyWindowsUserEnv(paths, proxyUrl, ca, { addPath = true, setPr
     }
   }
 
-  writeWindowsUserEnvChanges(changes);
+  writeWindowsUserEnvChanges(changes, { pathKind: currentEnv.PathKind });
   ensureDir(snapFile);
   fs.writeFileSync(snapFile, JSON.stringify(snapshot, null, 2), 'utf8');
   return { applied: true, addPath, setProxyEnv };
@@ -648,7 +693,7 @@ export function removeWindowsUserEnv(paths) {
   if (plan.nextPath !== undefined) {
     changes.Path = plan.nextPath;
   }
-  writeWindowsUserEnvChanges(changes);
+  writeWindowsUserEnvChanges(changes, { pathKind: currentEnv.PathKind });
   return {
     removed: true,
     restored: Object.keys(plan.actions),
@@ -673,6 +718,26 @@ function stripProfileBlock(content) {
 }
 
 /**
+ * 프로필을 고칠 때는 원래 바이트를 그대로 둔다. BOM 없는 CP949 프로필을 UTF-8로 읽고 저장하면 한글이 영구히 깨진다.
+ * 우리 블록은 ASCII로만 쓰므로 어떤 인코딩에 붙여도 안전하다(UTF-16만 따로 처리).
+ */
+function readProfileRaw(file) {
+  const buf = fs.existsSync(file) ? fs.readFileSync(file) : Buffer.alloc(0);
+  const encoding = buf[0] === 0xff && buf[1] === 0xfe ? 'utf16le' : 'latin1';
+  return { text: buf.toString(encoding), encoding };
+}
+
+/** 한글 경로도 ASCII만으로 적은 PowerShell 문자열 표현 */
+function psAscii(value) {
+  const text = String(value);
+  if (isAsciiPath(text)) return psQuote(text);
+  const escaped = [...text].map((ch) => (/[A-Za-z0-9 :/_-]/.test(ch)
+    ? ch
+    : [...Array(ch.length).keys()].map((i) => `\\u${ch.charCodeAt(i).toString(16).padStart(4, '0')}`).join(''))).join('');
+  return `([regex]::Unescape('${escaped}'))`;
+}
+
+/**
  * Windows PowerShell(5.1 및 7+) 시작 시 프록시·플로팅 위젯 자동 기동 및 짧은 사용법 배너 출력 블록 등록.
  * 비대화형 스크립트 실행에는 영향이 없도록 대화형 ConsoleHost에서만 실행한다.
  */
@@ -680,14 +745,12 @@ export function installShellAutoStart(paths) {
   if (process.platform !== 'win32') return [];
   const invoke = getSelfInvoke(paths, PACKAGE_ROOT);
   const checkTarget = invoke.prefixArgs[0] || invoke.bin;
-  const runLine = invoke.prefixArgs.length
-    ? `  & '${invoke.bin.replace(/'/g, "''")}' '${invoke.prefixArgs[0].replace(/'/g, "''")}' ensure`
-    : `  & '${invoke.bin.replace(/'/g, "''")}' ensure`;
+  const runLine = `  & ${[invoke.bin, ...invoke.prefixArgs].map(psAscii).join(' ')} ensure`;
   const block = [
     PROFILE_START,
-    `if ([Environment]::UserInteractive -and $Host.Name -eq 'ConsoleHost' -and (Test-Path '${checkTarget.replace(/'/g, "''")}')) {`,
-    `  $__piiShims = '${paths.shimsDir.replace(/'/g, "''")}'`,
-    '  if (-not ($env:Path -like "*$__piiShims*")) { $env:Path = "$__piiShims;$env:Path" }',
+    `if ([Environment]::UserInteractive -and $Host.Name -eq 'ConsoleHost' -and (Test-Path -LiteralPath ${psAscii(checkTarget)})) {`,
+    `  $__piiShims = ${psAscii(paths.shimsDir)}`,
+    '  if (($env:Path -split \';\') -notcontains $__piiShims) { $env:Path = "$__piiShims;$env:Path" }',
     runLine,
     '}',
     PROFILE_END,
@@ -696,11 +759,9 @@ export function installShellAutoStart(paths) {
   const updated = [];
   for (const prof of getPowerShellProfilePaths(paths.userHome)) {
     fs.mkdirSync(path.dirname(prof), { recursive: true });
-    const prev = fs.existsSync(prof) ? fs.readFileSync(prof, 'utf8').replace(/^\uFEFF/, '') : '';
-    const cleaned = stripProfileBlock(prev).trimEnd();
-    const next = cleaned ? `${cleaned}\r\n\r\n${block}\r\n` : `${block}\r\n`;
-    // PowerShell 5.1 UTF-8 호환을 위해 BOM 포함 저장
-    fs.writeFileSync(prof, `\uFEFF${next}`, 'utf8');
+    const { text, encoding } = readProfileRaw(prof);
+    const cleaned = stripProfileBlock(text).replace(/[ \t\r\n]+$/, '');
+    fs.writeFileSync(prof, cleaned ? `${cleaned}\r\n\r\n${block}\r\n` : `${block}\r\n`, encoding);
     updated.push(prof);
   }
   return updated;
@@ -763,10 +824,14 @@ export function installUnixShellEnv(paths, proxyUrl, ca, { addPath = true, setPr
     lines.push('esac');
   }
   lines.push(PROFILE_END);
-  const block = lines.join('\n');
-
+  const targets = getUnixShellProfilePaths(paths.userHome, platform);
+  const bannerStart = lines.indexOf('case "$-" in');
   const updated = [];
-  for (const prof of getUnixShellProfilePaths(paths.userHome, platform)) {
+  for (const prof of targets) {
+    // Debian·Ubuntu의 ~/.profile은 ~/.bashrc를 다시 부르므로 양쪽에 넣으면 상태 안내가 두 번 나온다.
+    const twice = path.basename(prof) === '.profile' && targets.some((p) => path.basename(p) === '.bashrc');
+    const own = twice && bannerStart > 0 ? [...lines.slice(0, bannerStart), PROFILE_END] : lines;
+    const block = own.join('\n');
     fs.mkdirSync(path.dirname(prof), { recursive: true });
     const prev = fs.existsSync(prof) ? fs.readFileSync(prof, 'utf8') : '';
     const cleaned = stripProfileBlock(prev).trimEnd();
@@ -803,10 +868,12 @@ export function uninstallShellAutoStart(paths) {
   const removed = [];
   for (const prof of getPowerShellProfilePaths(paths.userHome)) {
     if (!fs.existsSync(prof)) continue;
-    const prev = fs.readFileSync(prof, 'utf8').replace(/^\uFEFF/, '');
-    if (!prev.includes(PROFILE_START)) continue;
-    const cleaned = stripProfileBlock(prev).trimEnd();
-    fs.writeFileSync(prof, cleaned ? `\uFEFF${cleaned}\r\n` : '', 'utf8');
+    const { text, encoding } = readProfileRaw(prof);
+    if (!text.includes(PROFILE_START)) continue;
+    const cleaned = stripProfileBlock(text).replace(/[ \t\r\n]+$/, '');
+    // 우리 블록만 있던 파일(BOM만 남는 경우 포함)은 설치 전에 없던 것이므로 지운다.
+    if (/^(?:\u00ef\u00bb\u00bf|\ufeff)?$/.test(cleaned)) fs.unlinkSync(prof);
+    else fs.writeFileSync(prof, `${cleaned}\r\n`, encoding);
     removed.push(prof);
   }
   return removed;
@@ -1208,25 +1275,18 @@ export function initAll(options = {}) {
 
 function stopWidgetProcess(paths) {
   if (process.platform !== 'win32' || process.env.PII_GUARD_SKIP_SYS_ENV === '1') return false;
-  let stopped = false;
-  const pidFile = path.join(paths.dataDir, 'widget.pid');
-  if (fs.existsSync(pidFile)) {
-    try {
-      const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
-      if (pid > 0) {
-        process.kill(pid);
-        stopped = true;
-      }
-    } catch {}
-  }
+  // widget.pid의 번호는 재부팅 뒤 다른 프로그램이 쓰고 있을 수 있으므로, 이 설치의 위젯 스크립트를 실행 중인 것만 끈다.
+  const script = path.join(paths.shimsDir, 'pii-guard-widget.ps1');
   try {
-    spawnSync('powershell', [
+    const res = spawnSync('powershell', [
       '-NoProfile',
       '-Command',
-      "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { $_.CommandLine -like '*pii-guard-widget.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
-    ], { stdio: 'ignore', timeout: 5000 });
-  } catch {}
-  return stopped;
+      `Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains('-File "' + ${psQuote(script)}) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; $_.ProcessId }`,
+    ], { encoding: 'utf8', timeout: 8000, windowsHide: true });
+    return Boolean((res.stdout || '').trim());
+  } catch {
+    return false;
+  }
 }
 
 export function uninstallAll({ keepPolicy = false, removeUserEnv = false } = {}) {

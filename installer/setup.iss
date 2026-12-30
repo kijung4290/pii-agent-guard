@@ -1,9 +1,9 @@
-; PII Agent Guard Windows 설치 마법사 (Inno Setup 6)
+﻿; PII Agent Guard Windows 설치 마법사 (Inno Setup 6)
 ; 관리자 권한 없이 사용자 폴더({localappdata}\Programs\PII Agent Guard)에 설치되며
 ; 설치 중 본인이 자주 사용하는 AI 에이전트 · IDE · 환경변수 · 하단 바 스타일을 직접 선택할 수 있다.
 
 #ifndef AppVersion
-  #define AppVersion "0.2.4"
+  #define AppVersion "0.2.5"
 #endif
 
 [Setup]
@@ -46,6 +46,8 @@ Name: "{userdesktop}\PII 필터 상태바"; Filename: "{app}\pii-guard.exe"; Par
 
 [Run]
 Filename: "{app}\pii-guard.exe"; Parameters: "{code:GetInitParameters}"; Flags: runhidden waituntilterminated
+; 프록시 환경변수만 있고 필터가 꺼져 있으면 AI 도구가 연결되지 않으므로, 마지막 화면의 선택과 상관없이 필터는 켠다.
+Filename: "{app}\pii-guard.exe"; Parameters: "start"; Flags: runhidden waituntilterminated
 Filename: "{app}\pii-guard.exe"; Parameters: "ensure --quiet"; Description: "지금 바로 개인정보 필터와 하단 상태바 시작"; Flags: nowait postinstall runhidden
 
 [UninstallRun]
@@ -171,6 +173,18 @@ begin
   ProtectModePage.Add('엄격 모드 (예외 무시 · 이미지/미판독 파일 모두 차단)');
   ProtectModePage.Add('일반 모드 (기본 개인정보 항목 중심)');
   ProtectModePage.SelectedValueIndex := 0;
+end;
+
+// 덮어 설치할 때 실행 중인 필터가 실행 파일을 잡고 있으면 교체에 실패한다. 파일을 복사하기 전에 이전 버전을 끝낸다.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Exe: String;
+  ResultCode: Integer;
+begin
+  Result := '';
+  Exe := ExpandConstant('{app}\pii-guard.exe');
+  if FileExists(Exe) then
+    Exec(Exe, 'stop', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
 function GetInitParameters(Param: String): String;

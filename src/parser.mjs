@@ -5,13 +5,45 @@ import zlib from 'node:zlib';
 
 export const INFERENCE_PATH_RE = /^\/v1\/messages\b|^\/v1\/responses\b|^\/v1\/chat\/completions\b|^\/backend-api\/codex\/responses\b|^\/backend-api\/(?:f\/)?conversation\b/;
 
-const META_PREFIXES = [
-  '<system-reminder>',
-  '<environment_context>',
-  '<permissions ',
-  '<collaboration_mode>',
-  '# AGENTS.md',
+// 에이전트가 자동으로 붙이는 메타 블록. 글 맨 앞에서 온전히 닫힌 블록만 건너뛴다.
+const META_BLOCKS = [
+  { open: /^<system-reminder>/, close: /<\/system-reminder>/ },
+  { open: /^<environment_context>/, close: /<\/environment_context>/ },
+  { open: /^<permissions [^>]*>/, close: /<\/permissions[^>]*>/ },
+  { open: /^<collaboration_mode>/, close: /<\/collaboration_mode>/ },
+  { open: /^# AGENTS\.md/, close: /<\/INSTRUCTIONS>/ },
 ];
+
+// 지침·날짜 등 매 요청에 붙는 자동 문맥. 여기까지 가리면 지침이 훼손되고 block 모드에서는 모든 요청이 막힌다.
+const AUTO_CONTEXT_RE = /^<system-reminder>\s*(?:As you answer the user's questions, you can use the following context|Codebase and user instructions are shown below)/;
+
+// Claude Code는 @파일 첨부, 열린 파일 변경분, 작업 중에 보낸 메시지도 <system-reminder>로 감싸 보낸다.
+// 줄 번호가 붙은 파일 내용(cat -n 형식)도 사용자 자료로 본다.
+const USER_DATA_RE = /Result of calling the|Called the \S+ tool|The user (?:sent|selected|opened|named|changed)|You changed a file|was (?:modified|changed)|hook (?:additional context|success)|^\s*\d+(?:→|\t)/m;
+
+/**
+ * 문자열을 검사할 부분과 건너뛸 자동 메타로 나눈다. 순서대로 이어 붙이면 원문과 같다.
+ * 닫히지 않은 블록과 메타 뒤에 이어진 글은 사용자 글로 보고 검사한다.
+ * @returns {{ text: string, inspect: boolean }[]}
+ */
+export function splitMeta(value) {
+  const parts = [];
+  let rest = value;
+  while (rest) {
+    const lead = rest.length - rest.trimStart().length;
+    const body = rest.slice(lead);
+    const block = META_BLOCKS.find((b) => b.open.test(body));
+    const end = block && block.close.exec(body);
+    if (!end) break;
+    const cut = end.index + end[0].length;
+    const meta = body.slice(0, cut);
+    const inspect = meta.startsWith('<system-reminder>') && !AUTO_CONTEXT_RE.test(meta) && USER_DATA_RE.test(meta);
+    parts.push({ text: rest.slice(0, lead + cut), inspect });
+    rest = body.slice(cut);
+  }
+  if (rest) parts.push({ text: rest, inspect: true });
+  return parts;
+}
 
 const SKIP_KEYS = new Set([
   'id',
@@ -56,11 +88,9 @@ function walkValue(value, out, stats, keyName = '') {
       stats.images += 1;
       return;
     }
-    const trimmed = value.trimStart();
-    for (const prefix of META_PREFIXES) {
-      if (trimmed.startsWith(prefix)) return;
+    for (const part of splitMeta(value)) {
+      if (part.inspect && part.text.length >= 2) out.push(part.text);
     }
-    if (value.length >= 2) out.push(value);
     return;
   }
   if (Array.isArray(value)) {
@@ -137,17 +167,13 @@ export async function maskInspectableContent(text, transformText) {
         stats.images += 1;
         return value;
       }
-      const trimmed = value.trimStart();
-      for (const prefix of META_PREFIXES) {
-        if (trimmed.startsWith(prefix)) return value;
+      let output = '';
+      for (const part of splitMeta(value)) {
+        const res = part.inspect && part.text.length >= 2 ? await transformText(part.text) : null;
+        if (res?.changed) stats.changed = true;
+        output += res?.changed ? res.masked : part.text;
       }
-      if (value.length < 2) return value;
-      const res = await transformText(value);
-      if (res.changed) {
-        stats.changed = true;
-        return res.masked;
-      }
-      return value;
+      return output;
     }
     if (Array.isArray(value)) {
       const next = new Array(value.length);

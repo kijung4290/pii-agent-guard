@@ -64,8 +64,9 @@ if (Test-Path $widgetPidFile) {
   try {
     $oldPid = [int](Get-Content $widgetPidFile -Raw).Trim()
     if ($oldPid -and $oldPid -ne $PID) {
-      $oldProc = Get-Process -Id $oldPid -ErrorAction SilentlyContinue
-      if ($oldProc) { Stop-Process -Id $oldPid -Force -ErrorAction SilentlyContinue }
+      # 재부팅 뒤에는 같은 번호를 다른 프로그램이 쓰고 있을 수 있으므로 위젯인지 확인하고 끈다.
+      $oldProc = Get-CimInstance Win32_Process -Filter "ProcessId=$oldPid" -ErrorAction SilentlyContinue
+      if ($oldProc -and $oldProc.CommandLine -like '*pii-guard-widget.ps1*') { Stop-Process -Id $oldPid -Force -ErrorAction SilentlyContinue }
     }
   } catch {}
 }
@@ -969,7 +970,7 @@ function Show-SettingsDialog {
   $rootDock.Margin = '12'
 
   $hdr = New-Object System.Windows.Controls.TextBlock
-  $hdr.Text = "PII Agent Guard 설정 (v$(if ($pol.version) { $pol.version } else { '0.2.2' }))"
+  $hdr.Text = "PII Agent Guard 설정 (v$(if ($pol.version) { $pol.version } else { '?' }))"
   $hdr.Foreground = Convert-Brush '#FF34D399'
   $hdr.FontFamily = 'Malgun Gothic'
   $hdr.FontSize = 14
