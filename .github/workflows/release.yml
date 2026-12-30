@@ -1,37 +1,44 @@
 name: Build and Release PII Agent Guard
 
+# - 태그(v*)를 푸시하면 빌드 → 실제 실행 검사 → 릴리스 게시 → 설치 명령 확인까지 진행한다.
+# - 수동 실행(workflow_dispatch)은 게시하지 않고 빌드와 검사만 한다. 태그를 만들기 전에 먼저 돌려 본다.
+# - Mac arm64 러너가 붐비면 15분 뒤 작업이 취소될 수 있다. 그때는 실행 화면에서 "Re-run failed jobs"를 누른다.
 on:
   push:
     tags:
       - 'v*'
   workflow_dispatch:
-    inputs:
-      tag:
-        description: '릴리스 태그 (예: v0.2.4)'
-        required: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-windows:
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
-      - name: 체크아웃
-        uses: actions/checkout@v4
-
-      - name: Node.js 22 설정
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
 
-      - name: 단위 및 E2E 프록시 자동 테스트
+      - name: 태그와 프로그램 버전 확인
+        shell: bash
         run: |
-          node tests/unit.test.mjs
-          node tests/proxy.test.mjs
+          VER="$(node -p "require('./package.json').version")"
+          grep -q "APP_VERSION = '$VER'" src/runtime.mjs
+          grep -q "AppVersion \"$VER\"" installer/setup.iss
+          if [ "$GITHUB_REF_TYPE" = tag ]; then test "$GITHUB_REF_NAME" = "v$VER"; fi
+
+      - name: 단위 및 E2E 프록시 자동 테스트
+        shell: bash
+        run: npm test
 
       - name: 단일 실행파일(pii-guard.exe) 빌드
         run: node tools/build-exe.mjs
+
+      - name: 실행본 검사 (실제 사용자 환경변수 등록·복원 포함)
+        run: node tools/smoke-binary.mjs dist/pii-guard.exe --real-env
 
       - name: Windows 설치 마법사(Inno Setup) 빌드
         shell: pwsh
@@ -39,9 +46,9 @@ jobs:
           $ver = (& .\dist\pii-guard.exe --version).Trim()
           Write-Host "Building Setup for version $ver"
           iscc "/DAppVersion=$ver" installer/setup.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Windows 아티팩트 업로드
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-windows-x64
           path: |
@@ -49,116 +56,182 @@ jobs:
             dist/PII-Agent-Guard-Setup-*.exe
           if-no-files-found: error
 
-  build-macos:
-    runs-on: macos-15-intel
+  check-windows-setup:
+    needs: build-windows
+    runs-on: windows-latest
+    timeout-minutes: 12
     steps:
-      - name: 체크아웃
-        uses: actions/checkout@v4
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-windows-x64
+          path: new
+      - name: 실행 중인 이전 버전 위에 덮어 설치하고 제거
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Invoke-Setup($exe) {
+            $p = Start-Process $exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -PassThru
+            $null = $p.Handle
+            if (-not $p.WaitForExit(180000)) { throw "시간 초과 $exe" }
+            if ($p.ExitCode -ne 0) { throw "종료 코드 $($p.ExitCode) $exe" }
+          }
+          function Get-UserPath {
+            $k = Get-Item HKCU:\Environment
+            "$($k.GetValueKind('Path'))|$($k.GetValue('Path', '', 'DoNotExpandEnvironmentNames'))"
+          }
+          function Test-Guard { try { (Invoke-RestMethod http://127.0.0.1:18765/__health -TimeoutSec 3).ok } catch { $false } }
+          $app = "$env:LOCALAPPDATA\Programs\PII Agent Guard"
+          gh release download --pattern 'PII-Agent-Guard-Setup-*.exe' --dir old
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Invoke-Setup (Get-Item old\*.exe).FullName
+          & "$app\pii-guard.exe" start
+          if (-not (Test-Guard)) { throw '이전 버전이 실행되지 않음' }
 
-      - name: Node.js 22 설정
-        uses: actions/setup-node@v4
+          # 한글 폴더와 %변수%가 든 PATH로 시작한다.
+          $mine = '%USERPROFILE%\bin;C:\' + [char]0xD55C + [char]0xAE00 + '\bin'
+          New-ItemProperty HKCU:\Environment -Name Path -PropertyType ExpandString -Force -Value $mine | Out-Null
+          $setup = (Get-Item new\PII-Agent-Guard-Setup-*.exe).FullName
+          Invoke-Setup $setup
+          $version = (& "$app\pii-guard.exe" --version).Trim()
+          if (-not $setup.EndsWith("-$version.exe")) { throw "덮어 설치되지 않음 $version" }
+          if (-not (Test-Guard)) { throw '설치 뒤 필터가 켜지지 않음' }
+          $expected = "ExpandString|$env:LOCALAPPDATA\pii-agent-guard\shims;$mine"
+          if ((Get-UserPath) -ne $expected) { throw "PATH가 달라짐 $(Get-UserPath)" }
+
+          Invoke-Setup "$app\unins000.exe"
+          for ($i = 0; $i -lt 60 -and (Test-Path "$app\pii-guard.exe"); $i++) { Start-Sleep 1 }
+          if (Test-Path "$app\pii-guard.exe") { throw '제거되지 않음' }
+          if (Test-Guard) { throw '제거 뒤에도 필터가 남음' }
+          if ((Get-UserPath) -ne "ExpandString|$mine") { throw "PATH가 복원되지 않음 $(Get-UserPath)" }
+          foreach ($n in 'HTTPS_PROXY', 'HTTP_PROXY', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'CODEX_CA_CERTIFICATE') {
+            if ((Get-Item HKCU:\Environment).GetValue($n)) { throw "$n 이(가) 남음" }
+          }
+          Write-Host "덮어 설치와 제거 확인 v$version"
+
+  build-unix:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-22.04, os: linux, ext: tar.xz }
+          - { runner: macos-15-intel, os: darwin, ext: tar.gz }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
 
-      - name: 단위 및 E2E 프록시 자동 테스트 (macOS)
-        run: |
-          node tests/unit.test.mjs
-          node tests/proxy.test.mjs
+      - name: 단위 및 E2E 프록시 자동 테스트
+        run: npm test
 
       - name: install.sh 구문 검증
         run: bash -n installer/install.sh
 
-      - name: macOS Intel (x64) 단일 실행파일 빌드 및 스모크 테스트
-        run: node tools/build-exe.mjs
+      - name: x64 실행파일 빌드와 실행 검사
+        run: |
+          node tools/build-exe.mjs
+          node tools/smoke-binary.mjs dist/pii-guard-${{ matrix.os }}-x64
 
-      - name: macOS Apple Silicon (arm64) 단일 실행파일 빌드 · 서명 및 검증
+      - name: arm64 실행파일 교차 빌드 (공식 Node SHA-256 검증)
         run: |
           NODE_VER="$(node -v)"
-          ARCHIVE="node-${NODE_VER}-darwin-arm64.tar.gz"
+          ARCHIVE="node-${NODE_VER}-${{ matrix.os }}-arm64.${{ matrix.ext }}"
           curl -fsSL "https://nodejs.org/dist/${NODE_VER}/${ARCHIVE}" -o "/tmp/${ARCHIVE}"
           curl -fsSL "https://nodejs.org/dist/${NODE_VER}/SHASUMS256.txt" -o /tmp/NODE_SHASUMS256.txt
           EXPECTED="$(grep "  ${ARCHIVE}\$" /tmp/NODE_SHASUMS256.txt | awk '{print $1}')"
-          ACTUAL="$(shasum -a 256 "/tmp/${ARCHIVE}" | awk '{print $1}')"
-          test "$EXPECTED" = "$ACTUAL"
+          ACTUAL="$(openssl dgst -sha256 "/tmp/${ARCHIVE}" | awk '{print $NF}')"
+          test -n "$EXPECTED" && test "$EXPECTED" = "$ACTUAL"
           mkdir -p /tmp/node-arm64
-          tar -xzf "/tmp/${ARCHIVE}" -C /tmp/node-arm64 --strip-components=1
+          tar -xf "/tmp/${ARCHIVE}" -C /tmp/node-arm64 --strip-components=1
           node tools/build-exe.mjs --target-arch arm64 --node-binary /tmp/node-arm64/bin/node
 
-      - name: macOS 아티팩트 업로드 (x64 · arm64)
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
-          name: release-macos
+          name: release-${{ matrix.os }}
           path: |
-            dist/pii-guard-darwin-x64
-            dist/pii-guard-darwin-arm64
+            dist/pii-guard-${{ matrix.os }}-x64
+            dist/pii-guard-${{ matrix.os }}-arm64
           if-no-files-found: error
 
-  build-linux:
-    runs-on: ubuntu-22.04
+  # 교차 빌드한 arm64 실행본은 빌드한 기계에서 돌려 볼 수 없으므로, 실제 arm64 기계에서 확인한 뒤에만 게시한다.
+  check-arm64:
+    needs: build-unix
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04-arm, os: linux }
+          - { runner: macos-26, os: darwin }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
     steps:
-      - name: 체크아웃
-        uses: actions/checkout@v4
-
-      - name: Node.js 22 설정
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
-
-      - name: 단위 및 E2E 프록시 자동 테스트 (Linux x64)
-        run: |
-          node tests/unit.test.mjs
-          node tests/proxy.test.mjs
-
-      - name: install.sh 구문 검증
-        run: bash -n installer/install.sh
-
-      - name: Linux x64 단일 실행파일 빌드 및 스모크 테스트
-        run: node tools/build-exe.mjs
-
-      - name: Linux arm64 단일 실행파일 빌드 및 검증
-        run: |
-          NODE_VER="$(node -v)"
-          ARCHIVE="node-${NODE_VER}-linux-arm64.tar.xz"
-          curl -fsSL "https://nodejs.org/dist/${NODE_VER}/${ARCHIVE}" -o "/tmp/${ARCHIVE}"
-          curl -fsSL "https://nodejs.org/dist/${NODE_VER}/SHASUMS256.txt" -o /tmp/NODE_SHASUMS256.txt
-          EXPECTED="$(grep "  ${ARCHIVE}\$" /tmp/NODE_SHASUMS256.txt | awk '{print $1}')"
-          ACTUAL="$(sha256sum "/tmp/${ARCHIVE}" | awk '{print $1}')"
-          test "$EXPECTED" = "$ACTUAL"
-          mkdir -p /tmp/node-linux-arm64
-          tar -xJf "/tmp/${ARCHIVE}" -C /tmp/node-linux-arm64 --strip-components=1
-          node tools/build-exe.mjs --target-arch arm64 --node-binary /tmp/node-linux-arm64/bin/node
-          file dist/pii-guard-linux-arm64
-
-      - name: Linux 아티팩트 업로드 (x64 · arm64)
-        uses: actions/upload-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
-          name: release-linux
-          path: |
-            dist/pii-guard-linux-x64
-            dist/pii-guard-linux-arm64
-          if-no-files-found: error
+          name: release-${{ matrix.os }}
+          path: dist
+      - name: arm64 실행본 검사
+        run: |
+          test "$(uname -m)" = arm64 || test "$(uname -m)" = aarch64
+          chmod +x dist/pii-guard-${{ matrix.os }}-arm64
+          node tools/smoke-binary.mjs dist/pii-guard-${{ matrix.os }}-arm64
 
   publish-release:
-    needs: [build-windows, build-macos, build-linux]
+    if: github.ref_type == 'tag'
+    needs: [build-windows, check-windows-setup, build-unix, check-arm64]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - name: 모든 플랫폼 아티팩트 다운로드
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: release-files
           merge-multiple: true
-
-      - name: 실행 권한 설정 및 통합 SHA256SUMS.txt 생성
+      - name: 통합 SHA256SUMS.txt 생성과 릴리스 게시
         run: |
-          cd release-files
-          chmod +x pii-guard-darwin-* pii-guard-linux-* || true
-          sha256sum * > SHA256SUMS.txt
-          ls -lh
-          cat SHA256SUMS.txt
+          (cd release-files && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          grep -q "^# PII Agent Guard $GITHUB_REF_NAME$" RELEASE_NOTES.md
+          tail -n +2 RELEASE_NOTES.md > notes.md
+          gh release create "$GITHUB_REF_NAME" release-files/* --verify-tag --latest --title "PII Agent Guard $GITHUB_REF_NAME" --notes-file notes.md
 
-      - name: GitHub Release 게시 (Windows · macOS · Linux 통합)
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          files: release-files/*
+  # README의 한 줄 설치 명령을 새 릴리스로 실제 실행해 본다.
+  verify-install:
+    needs: publish-release
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-latest, ubuntu-22.04, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - name: Windows PowerShell 한 줄 설치
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          irm "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/$env:GITHUB_REF_NAME/installer/install.ps1" | iex
+          $exe = "$env:LOCALAPPDATA\Programs\PII Agent Guard\pii-guard.exe"
+          if ("v$(& $exe --version)" -ne $env:GITHUB_REF_NAME) { throw '버전이 다름' }
+          & $exe status
+          & $exe uninstall
+      - name: macOS · Linux 한 줄 설치
+        if: runner.os != 'Windows'
+        run: |
+          set -o pipefail
+          curl -fsSL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_REF_NAME/installer/install.sh" | bash
+          test "v$("$HOME/.local/bin/pii-guard" --version)" = "$GITHUB_REF_NAME"
+          "$HOME/.local/bin/pii-guard" status
+          "$HOME/.local/bin/pii-guard" uninstall
+          ! grep -l pii-agent-guard "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile" 2>/dev/null

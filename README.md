@@ -1,9 +1,9 @@
-# PII Agent Guard (v0.2.4)
+# PII Agent Guard (v0.2.5)
 
-**Windows · macOS (Apple Silicon / Intel) · Linux (x64)** 지원!
+**Windows · macOS (Apple Silicon / Intel) · Linux (x64 / arm64)** 지원!
 **Claude Code · Codex · Antigravity** (그리고 이를 감싸 실행하는 **Herdr · Orca · Paseo · VS Code · Antigravity IDE · Cursor · Windsurf · 터미널 · 데스크톱 앱**)에서 개인정보가 **AI 회사 서버로 전송되기 전에 내 PC에서 자동으로 가리거나 차단**하는 로컬 개인정보 필터입니다.
 
-기존 크롬 확장 [personal-information-filter-in-ai](https://github.com/kijung4290/personal-information-filter-in-ai)의 한국어 개인정보 검출 엔진을 내장하고 있으며, **배포본(`Setup.exe` / `pii-guard.exe` / `pii-guard-darwin-*` / `pii-guard-linux-x64`)은 Node.js · OpenSSL · Git 등 개발환경이 전혀 없는 PC에서도 단독으로 작동**합니다.
+기존 크롬 확장 [personal-information-filter-in-ai](https://github.com/kijung4290/personal-information-filter-in-ai)의 한국어 개인정보 검출 엔진을 내장하고 있으며, **배포본(`Setup.exe` / `pii-guard.exe` / `pii-guard-darwin-*` / `pii-guard-linux-*`)은 Node.js · OpenSSL · Git 등 개발환경이 전혀 없는 PC에서도 단독으로 작동**합니다.
 
 ---
 
@@ -25,7 +25,7 @@ irm https://raw.githubusercontent.com/kijung4290/pii-agent-guard/main/installer/
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/kijung4290/pii-agent-guard/main/installer/install.ps1))) -Custom
 ```
 
-### 방법 3: macOS · Linux 1줄 설치 (Apple Silicon · Intel · Linux x64)
+### 방법 3: macOS · Linux 1줄 설치 (Apple Silicon · Intel · Linux x64/arm64)
 ```bash
 # 현재 PC 환경 자동 감지 설치 (~/.local/bin/pii-guard 설치 + ~/.zshrc·~/.bashrc + IDE 하단 상태바 + 자동 시작)
 curl -fsSL https://raw.githubusercontent.com/kijung4290/pii-agent-guard/main/installer/install.sh | bash
@@ -55,6 +55,9 @@ curl -fsSL https://raw.githubusercontent.com/kijung4290/pii-agent-guard/main/ins
 | **Claude Desktop 앱 — 「Code」 탭 (로컬 세션)** | ✅ 지원 | `~/.claude/settings.json` 공유 (프록시 + Hook) | 앱 1회 완전 재시작 후 적용 |
 | **Claude Desktop 앱 — 일반 「Chat」 탭** | ❌ 미지원 | - | Electron 웹 채팅은 `settings.json`을 읽지 않음 → 웹 크롬 확장([personal-information-filter-in-ai](https://github.com/kijung4290/personal-information-filter-in-ai)) 사용 권장 |
 | **Codex 데스크톱 앱 (Windows)** | ✅ 지원 | 사용자 환경변수(`HTTPS_PROXY`, `CODEX_CA_CERTIFICATE`, `SSL_CERT_FILE`) + `~/.codex/hooks.json` | 앱 1회 재시작 필요. `hooks.json`은 앱 내 훅 승인(Trust)이 필요할 수 있음. WSL2 내부 실행 시 WSL 셸 별도 설정 필요 |
+
+> **프록시를 거치지 않는 앱에서는 가림전송 대신 차단합니다**
+> `가림전송`은 로컬 프록시가 글을 바꿔 보내는 방식입니다. 전역 프록시 환경변수를 끈 채 Codex 데스크톱 앱처럼 프록시를 거치지 않는 앱을 쓰면, 개인정보가 든 프롬프트와 파일 읽기를 훅이 막습니다. 가려서 보내려면 `pii-guard setup`에서 전역 프록시·CA 환경변수를 켜고 앱을 다시 시작하세요.
 
 > **Antigravity CLI / IDE의 한계 안내**
 > Google 약관의 비공개 프로토콜 역공학 금지 조항을 준수하기 위해 Antigravity 트래픽은 프록시 복호화를 하지 않고 공식 `hooks.json`만 사용합니다. 따라서 `read_file` 파일 읽기와 직접 입력 프롬프트는 보호되지만, `run_command` 명령 실행 결과(stdout)에 우연히 출력되는 개인정보까지는 막지 못합니다.
@@ -132,7 +135,7 @@ pii-guard uninstall --remove-user-env  # 기존 훅을 보존하며 완전 제�
 - 위젯이 GitHub Releases의 최신 버전을 주기적으로 확인하며, 새 버전이 올라오면 **`vX.Y.Z ↑`** 버튼이 자동으로 표시됩니다.
 - 버튼 클릭 또는 터미널 **`pii-guard update`** 실행 시:
   1. GitHub 최신 `pii-guard.exe`와 `SHA256SUMS.txt` 다운로드
-  2. **SHA-256 무결성 검증** 통과 시에만 기존 실행 파일 원자적 교체
+  2. **SHA-256 무결성 검증** 통과 시에만 기존 실행 파일 원자적 교체 (체크섬 파일이 없는 릴리스는 설치하지 않음)
   3. 훅 · 위젯 · VS Code 확장 · 프록시 자동 재기동까지 한 번에 실시간 반영
 
 ---
@@ -159,8 +162,16 @@ npm test
 # 3. 단일 독립 실행파일(dist/pii-guard.exe) 및 SHA256SUMS.txt 빌드
 npm run build:exe
 
-# 4. 태그 푸시 -> GitHub Actions(.github/workflows/release.yml)가
-#    자동으로 테스트 + pii-guard.exe + Inno Setup 설치파일(Setup.exe) + SHA256SUMS.txt를 릴리스 게시
-git tag v0.2.2
-git push origin v0.2.2
+# 4. 빌드한 실행파일을 임시 폴더에서 실제로 돌려 보는 검사 (PC 설정은 바꾸지 않음)
+npm run smoke -- dist/pii-guard.exe
+
+# 5. 버전 올리기: package.json · src/runtime.mjs · installer/setup.iss · README.md · RELEASE_NOTES.md
+# 6. 게시하지 않고 모든 운영체제의 빌드와 검사만 먼저 실행
+gh workflow run release.yml
+
+# 7. 통과하면 태그 푸시 -> 같은 검사를 다시 거쳐 릴리스를 게시하고, 한 줄 설치 명령까지 확인
+git tag vX.Y.Z
+git push origin vX.Y.Z
 ```
+
+Apple Silicon 실행본은 실제 arm64 Mac 러너에서 돌려 본 뒤에만 게시합니다. GitHub의 Mac 러너가 붐비면 15분 뒤 작업이 취소될 수 있는데, 코드 문제가 아니므로 실행 화면에서 **Re-run failed jobs**를 누르면 이어서 진행됩니다.
