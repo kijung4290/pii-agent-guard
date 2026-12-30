@@ -453,10 +453,11 @@ await test('가림전송 모드: 프록시를 거치지 않는 앱에서는 훅�
 await test('settings.json: 확장자 없는 실행본의 훅도 중복 없이 제거하고, 설치 전 env 값을 되돌림', () => {
   const paths = getPaths();
   fs.mkdirSync(path.dirname(paths.claudeSettings), { recursive: true });
-  const unixHook = { hooks: [{ type: 'command', command: '"/home/u/.local/bin/pii-guard" hook --agent claude' }] };
+  const unixHooks = ['/home/u/.local/bin/pii-guard', '/Users/u/Downloads/pii-guard-darwin-arm64', 'C:\\Users\\u\\Downloads\\pii-guard (1).exe']
+    .map((file) => ({ hooks: [{ type: 'command', command: `"${file}" hook --agent claude` }] }));
   const otherHook = { hooks: [{ type: 'command', command: 'notify --name my-pii-guard-notes' }] };
   const before = { HTTPS_PROXY: 'http://corp-proxy.local:8080', NODE_EXTRA_CA_CERTS: '/corp/root.pem', FOO: '1' };
-  fs.writeFileSync(paths.claudeSettings, JSON.stringify({ hooks: { UserPromptSubmit: [unixHook, otherHook] }, env: before }));
+  fs.writeFileSync(paths.claudeSettings, JSON.stringify({ hooks: { UserPromptSubmit: [...unixHooks, otherHook] }, env: before }));
   const ca = { caCertFile: paths.caCertFile, caBundleFile: paths.caBundleFile };
   // 포트를 바꿔 두 번 적용해도 처음 값만 원본으로 남아야 함
   installClaudeConfig(paths, 'http://127.0.0.1:19001', ca);

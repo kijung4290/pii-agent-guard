@@ -71,9 +71,9 @@ function hookCommandFor(agent, paths) {
 
 function isOurHookEntry(entry) {
   if (!entry || typeof entry !== 'object') return false;
-  // macOS·Linux 단독 실행본은 확장자 없이 "~/.local/bin/pii-guard" hook --agent … 형태로 등록된다.
+  // macOS·Linux 단독 실행본은 확장자가 없고(~/.local/bin/pii-guard), 내려받은 이름(pii-guard-darwin-arm64) 그대로 쓰기도 한다.
   const match = (s) => typeof s === 'string'
-    && /pii-guard(?:-entry)?(?:\.(?:mjs|exe)|["']?\s+hook\s+--agent\b)/i.test(s);
+    && /pii-guard(?:-entry)?\.(?:mjs|exe)|pii-guard[^"'\\/]*["']?\s+hook\s+--agent\b/i.test(s);
   if (match(entry.command)) return true;
   if (Array.isArray(entry.hooks)) {
     return entry.hooks.some((h) => match(h?.command));

@@ -66,7 +66,7 @@ jobs:
           name: release-windows-x64
           path: new
       - name: 실행 중인 이전 버전 위에 덮어 설치하고 제거
-        shell: powershell
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -219,11 +219,12 @@ jobs:
       - name: Windows PowerShell 한 줄 설치
         if: runner.os == 'Windows'
         shell: powershell
+        # 러너는 이 스크립트를 BOM 없이 저장하므로 Windows PowerShell 5.1에서는 ASCII만 쓴다.
         run: |
           $ErrorActionPreference = 'Stop'
           irm "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/$env:GITHUB_REF_NAME/installer/install.ps1" | iex
           $exe = "$env:LOCALAPPDATA\Programs\PII Agent Guard\pii-guard.exe"
-          if ("v$(& $exe --version)" -ne $env:GITHUB_REF_NAME) { throw '버전이 다름' }
+          if ("v$(& $exe --version)" -ne $env:GITHUB_REF_NAME) { throw 'version mismatch' }
           & $exe status
           & $exe uninstall
       - name: macOS · Linux 한 줄 설치
