@@ -1,0 +1,19 @@
+{
+  "name": "pii-agent-guard",
+  "version": "0.2.0",
+  "description": "Claude Code, Codex, Antigravity(Herdr, Orca, Paseo, VS Code 포함)용 로컬 개인정보 필터 및 실시간 자동 업데이터",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "pii-guard": "./bin/pii-guard.mjs"
+  },
+  "scripts": {
+    "test": "node tests/unit.test.mjs && node tests/proxy.test.mjs",
+    "test:unit": "node tests/unit.test.mjs",
+    "test:proxy": "node tests/proxy.test.mjs",
+    "sync:engine": "node tools/sync-engine.mjs",
+    "build:exe": "node tools/build-exe.mjs"
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "name": "pii-agent-guard-statusbar",
+  "displayName": "PII Agent Guard Status Bar",
+  "description": "VS Code 하단 상태바에서 PII Agent Guard를 원클릭으로 켜고 끄며 가림전송/모드를 전환합니다.",
+  "version": "0.1.0",
+  "publisher": "local",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "piiAgentGuard.menu",
+        "title": "PII Agent Guard: 제어 메뉴 열기"
+      },
+      {
+        "command": "piiAgentGuard.toggle",
+        "title": "PII Agent Guard: 보호 켜기 / 끄기"
+      }
+    ]
+  }
+}

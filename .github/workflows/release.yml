@@ -1,0 +1,62 @@
+name: Build and Release PII Agent Guard
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '릴리스 태그 (예: v0.2.0)'
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: 체크아웃
+        uses: actions/checkout@v4
+
+      - name: Node.js 22 설정
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 단위 및 E2E 프록시 자동 테스트
+        run: |
+          node tests/unit.test.mjs
+          node tests/proxy.test.mjs
+
+      - name: 단일 실행파일(pii-guard.exe) 빌드
+        run: node tools/build-exe.mjs
+
+      - name: Windows 설치 마법사(Inno Setup) 빌드
+        shell: pwsh
+        run: |
+          $ver = (& .\dist\pii-guard.exe --version).Trim()
+          Write-Host "Building Setup for version $ver"
+          iscc "/DAppVersion=$ver" installer/setup.iss
+
+      - name: 전체 릴리스 SHA256SUMS.txt 생성
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path dist -Include 'pii-guard.exe','PII-Agent-Guard-Setup-*.exe' -File
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($f.Name)"
+          }
+          $lines | Set-Content -Path dist/SHA256SUMS.txt -Encoding ASCII
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: GitHub Release 게시 (실시간 자동 업데이트 연동)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/pii-guard.exe
+            dist/PII-Agent-Guard-Setup-*.exe
+            dist/SHA256SUMS.txt
