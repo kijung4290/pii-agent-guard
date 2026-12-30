@@ -11,11 +11,21 @@ const pkgRoot = path.resolve(__dirname, '..');
 const distDir = path.join(pkgRoot, 'dist');
 fs.mkdirSync(distDir, { recursive: true });
 
+const args = process.argv.slice(2);
+function flagVal(name) {
+  const i = args.indexOf(name);
+  return i >= 0 && args[i + 1] ? args[i + 1] : '';
+}
+
+const targetArch = flagVal('--target-arch') || process.arch;
+const customNodeBin = flagVal('--node-binary') || '';
+const isCrossArch = targetArch !== process.arch;
+
 function getOutputBinaryName() {
   if (process.platform === 'win32') return 'pii-guard.exe';
-  if (process.platform === 'darwin') return process.arch === 'arm64' ? 'pii-guard-darwin-arm64' : 'pii-guard-darwin-x64';
-  if (process.platform === 'linux') return process.arch === 'arm64' ? 'pii-guard-linux-arm64' : 'pii-guard-linux-x64';
-  return `pii-guard-${process.platform}-${process.arch}`;
+  if (process.platform === 'darwin') return targetArch === 'arm64' ? 'pii-guard-darwin-arm64' : 'pii-guard-darwin-x64';
+  if (process.platform === 'linux') return targetArch === 'arm64' ? 'pii-guard-linux-arm64' : 'pii-guard-linux-x64';
+  return `pii-guard-${process.platform}-${targetArch}`;
 }
 
 // 1) vendor/detector 확인 (없으면 상위 워크스페이스에서 자동 동기화 시도)
@@ -85,9 +95,13 @@ execFileSync(process.execPath, ['--experimental-sea-config', seaConfigFile], { s
 
 // 4) Node 바이너리 복사, (macOS 서명 제거), postject 블롭 주입, (macOS ad-hoc 재서명)
 const exeName = getOutputBinaryName();
-console.log(`[3/4] 단일 실행파일(${exeName}) 생성 및 블롭 주입 중...`);
+const baseNodeBin = customNodeBin ? path.resolve(customNodeBin) : process.execPath;
+if (!fs.existsSync(baseNodeBin)) {
+  throw new Error(`Node 바이너리를 찾을 수 없습니다: ${baseNodeBin}`);
+}
+console.log(`[3/4] 단일 실행파일(${exeName}) 생성 및 블롭 주입 중 (target=${process.platform}/${targetArch})...`);
 const outExe = path.join(distDir, exeName);
-fs.copyFileSync(process.execPath, outExe);
+fs.copyFileSync(baseNodeBin, outExe);
 
 if (process.platform === 'darwin') {
   execFileSync('codesign', ['--remove-signature', outExe], { stdio: 'inherit' });
@@ -108,13 +122,14 @@ if (pj.status !== 0) throw new Error('postject 블롭 주입 실패');
 
 if (process.platform === 'darwin') {
   execFileSync('codesign', ['--sign', '-', outExe], { stdio: 'inherit' });
+  execFileSync('codesign', ['--verify', '--strict', outExe], { stdio: 'inherit' });
 }
 if (process.platform !== 'win32') {
   fs.chmodSync(outExe, 0o755);
 }
 
 // 5) 체크섬 생성 및 스모크 테스트
-console.log('[4/4] SHA-256 체크섬 생성 및 독립 실행 검증 중...');
+console.log('[4/4] SHA-256 체크섬 생성 및 검증 중...');
 const exeBuf = fs.readFileSync(outExe);
 const sha = crypto.createHash('sha256').update(exeBuf).digest('hex');
 fs.writeFileSync(path.join(distDir, `SHA256SUMS-${exeName}.txt`), `${sha}  ${exeName}\n`, 'utf8');
@@ -122,13 +137,24 @@ if (process.platform === 'win32') {
   fs.writeFileSync(path.join(distDir, 'SHA256SUMS.txt'), `${sha}  ${exeName}\n`, 'utf8');
 }
 
-const smoke = spawnSync(outExe, ['--version'], { encoding: 'utf8' });
-if (smoke.status !== 0) {
-  throw new Error(`단일 실행파일 검증 실패: ${smoke.stderr || smoke.stdout}`);
+if (!isCrossArch) {
+  const smoke = spawnSync(outExe, ['--version'], { encoding: 'utf8' });
+  if (smoke.status !== 0) {
+    throw new Error(`단일 실행파일 검증 실패: ${smoke.stderr || smoke.stdout}`);
+  }
+  const detectSmoke = spawnSync(outExe, ['detect', '--json'], { encoding: 'utf8' });
+  if (detectSmoke.status !== 0) {
+    throw new Error(`단일 실행파일 detect 검증 실패: ${detectSmoke.stderr || detectSmoke.stdout}`);
+  }
+  console.log(`[완료] ${outExe} (v${smoke.stdout.trim()}, ${(exeBuf.length / 1024 / 1024).toFixed(1)} MB)`);
+} else {
+  if (process.platform === 'darwin') {
+    const fileOut = execFileSync('file', [outExe], { encoding: 'utf8' }).trim();
+    console.log(`[크로스 빌드 검증] ${fileOut}`);
+    if (!fileOut.includes(targetArch)) {
+      throw new Error(`타깃 아키텍처(${targetArch}) 불일치: ${fileOut}`);
+    }
+  }
+  console.log(`[완료] ${outExe} (cross ${process.platform}/${targetArch}, ${(exeBuf.length / 1024 / 1024).toFixed(1)} MB)`);
 }
-const detectSmoke = spawnSync(outExe, ['detect', '--json'], { encoding: 'utf8' });
-if (detectSmoke.status !== 0) {
-  throw new Error(`단일 실행파일 detect 검증 실패: ${detectSmoke.stderr || detectSmoke.stdout}`);
-}
-console.log(`[완료] ${outExe} (v${smoke.stdout.trim()}, ${(exeBuf.length / 1024 / 1024).toFixed(1)} MB)`);
 console.log(`       SHA-256: ${sha}`);

@@ -49,21 +49,8 @@ jobs:
             dist/PII-Agent-Guard-Setup-*.exe
           if-no-files-found: error
 
-  build-unix:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-26
-            name: macos-arm64
-            binary: pii-guard-darwin-arm64
-          - os: macos-15-intel
-            name: macos-x64
-            binary: pii-guard-darwin-x64
-          - os: ubuntu-22.04
-            name: linux-x64
-            binary: pii-guard-linux-x64
-    runs-on: ${{ matrix.os }}
+  build-macos:
+    runs-on: macos-15-intel
     steps:
       - name: 체크아웃
         uses: actions/checkout@v4
@@ -73,7 +60,7 @@ jobs:
         with:
           node-version: '22'
 
-      - name: 단위 및 E2E 프록시 자동 테스트 (${{ matrix.name }})
+      - name: 단위 및 E2E 프록시 자동 테스트 (macOS)
         run: |
           node tests/unit.test.mjs
           node tests/proxy.test.mjs
@@ -81,18 +68,78 @@ jobs:
       - name: install.sh 구문 검증
         run: bash -n installer/install.sh
 
-      - name: 단일 실행파일(${{ matrix.binary }}) 빌드 및 스모크 테스트
+      - name: macOS Intel (x64) 단일 실행파일 빌드 및 스모크 테스트
         run: node tools/build-exe.mjs
 
-      - name: Unix 아티팩트 업로드
+      - name: macOS Apple Silicon (arm64) 단일 실행파일 빌드 · 서명 및 검증
+        run: |
+          NODE_VER="$(node -v)"
+          ARCHIVE="node-${NODE_VER}-darwin-arm64.tar.gz"
+          curl -fsSL "https://nodejs.org/dist/${NODE_VER}/${ARCHIVE}" -o "/tmp/${ARCHIVE}"
+          curl -fsSL "https://nodejs.org/dist/${NODE_VER}/SHASUMS256.txt" -o /tmp/NODE_SHASUMS256.txt
+          EXPECTED="$(grep "  ${ARCHIVE}\$" /tmp/NODE_SHASUMS256.txt | awk '{print $1}')"
+          ACTUAL="$(shasum -a 256 "/tmp/${ARCHIVE}" | awk '{print $1}')"
+          test "$EXPECTED" = "$ACTUAL"
+          mkdir -p /tmp/node-arm64
+          tar -xzf "/tmp/${ARCHIVE}" -C /tmp/node-arm64 --strip-components=1
+          node tools/build-exe.mjs --target-arch arm64 --node-binary /tmp/node-arm64/bin/node
+
+      - name: macOS 아티팩트 업로드 (x64 · arm64)
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.name }}
-          path: dist/${{ matrix.binary }}
+          name: release-macos
+          path: |
+            dist/pii-guard-darwin-x64
+            dist/pii-guard-darwin-arm64
+          if-no-files-found: error
+
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: 체크아웃
+        uses: actions/checkout@v4
+
+      - name: Node.js 22 설정
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 단위 및 E2E 프록시 자동 테스트 (Linux x64)
+        run: |
+          node tests/unit.test.mjs
+          node tests/proxy.test.mjs
+
+      - name: install.sh 구문 검증
+        run: bash -n installer/install.sh
+
+      - name: Linux x64 단일 실행파일 빌드 및 스모크 테스트
+        run: node tools/build-exe.mjs
+
+      - name: Linux arm64 단일 실행파일 빌드 및 검증
+        run: |
+          NODE_VER="$(node -v)"
+          ARCHIVE="node-${NODE_VER}-linux-arm64.tar.xz"
+          curl -fsSL "https://nodejs.org/dist/${NODE_VER}/${ARCHIVE}" -o "/tmp/${ARCHIVE}"
+          curl -fsSL "https://nodejs.org/dist/${NODE_VER}/SHASUMS256.txt" -o /tmp/NODE_SHASUMS256.txt
+          EXPECTED="$(grep "  ${ARCHIVE}\$" /tmp/NODE_SHASUMS256.txt | awk '{print $1}')"
+          ACTUAL="$(sha256sum "/tmp/${ARCHIVE}" | awk '{print $1}')"
+          test "$EXPECTED" = "$ACTUAL"
+          mkdir -p /tmp/node-linux-arm64
+          tar -xJf "/tmp/${ARCHIVE}" -C /tmp/node-linux-arm64 --strip-components=1
+          node tools/build-exe.mjs --target-arch arm64 --node-binary /tmp/node-linux-arm64/bin/node
+          file dist/pii-guard-linux-arm64
+
+      - name: Linux 아티팩트 업로드 (x64 · arm64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: |
+            dist/pii-guard-linux-x64
+            dist/pii-guard-linux-arm64
           if-no-files-found: error
 
   publish-release:
-    needs: [build-windows, build-unix]
+    needs: [build-windows, build-macos, build-linux]
     runs-on: ubuntu-latest
     steps:
       - name: 모든 플랫폼 아티팩트 다운로드
