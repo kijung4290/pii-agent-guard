@@ -14,6 +14,122 @@ import { loadPolicy, recordStat } from './policy.mjs';
 
 const FILE_PATH_KEYS = ['Path', 'path', 'file_path', 'filePath', 'target_file', 'TargetFile'];
 
+// 한국어 조사 및 문장 끝 구두점 제거 후보 (예: @명단.csv를, @메모.txt에서, @a.csv,)
+const KO_SUFFIX_RE = /(?:으로부터|로부터|에서는|에서의|으로서|로서|으로|에서|에게|한테|부터|까지|처럼|보다|라고|하고|이랑|랑|을|를|은|는|이|가|에|의|로|도|와|과|만)$/;
+const TRAILING_PUNCT_RE = /[.,;:!?)\]}>'"]+$/;
+
+function resolveExistingFile(rawToken, cwd) {
+  const candidates = [];
+  const base = String(rawToken || '').trim();
+  if (!base) return null;
+  candidates.push(base);
+
+  const noPunct = base.replace(TRAILING_PUNCT_RE, '');
+  if (noPunct && noPunct !== base) candidates.push(noPunct);
+
+  const noKo = noPunct.replace(KO_SUFFIX_RE, '');
+  if (noKo && noKo !== noPunct) candidates.push(noKo);
+
+  const noKoPunct = noKo.replace(TRAILING_PUNCT_RE, '');
+  if (noKoPunct && noKoPunct !== noKo) candidates.push(noKoPunct);
+
+  for (const cand of candidates) {
+    if (!cand || cand.startsWith('http://') || cand.startsWith('https://')) continue;
+    const abs = path.isAbsolute(cand) ? cand : path.resolve(cwd, cand);
+    try {
+      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+        return { matchedToken: cand, absPath: abs };
+      }
+    } catch {}
+  }
+  return null;
+}
+
+/**
+ * 프롬프트 문장 안의 @파일 멘션(@파일명, @"공백 경로.csv", @명단.csv를 등)을 찾아
+ * 실제로 디스크에 존재하는 파일 목록을 반환한다. (이메일 user@domain.com은 제외)
+ */
+export function extractAtMentionedFiles(text, cwd = process.cwd()) {
+  const src = String(text || '');
+  if (!src.includes('@')) return [];
+
+  const found = [];
+  const seen = new Set();
+  // @ 바로 앞이 문자열 시작이거나 공백/괄호/따옴표/구두점일 때만 멘션으로 인식 (이메일 오탐 방지)
+  const re = /(^|[\s([{"'`,;:])@(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"'`<>|]+))/g;
+  let m;
+  while ((m = re.exec(src)) !== null) {
+    const quoted = m[2] || m[3];
+    const bare = m[4];
+    const raw = quoted || bare || '';
+    const resolved = resolveExistingFile(raw, cwd);
+    if (!resolved) continue;
+    const key = resolved.absPath.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    const mentionStart = m.index + m[1].length;
+    const rawSpan = quoted
+      ? `@${src[mentionStart + 1]}${quoted}${src[mentionStart + 1]}`
+      : `@${resolved.matchedToken}`;
+    found.push({
+      mention: rawSpan,
+      rawToken: resolved.matchedToken,
+      absPath: resolved.absPath,
+    });
+  }
+  return found;
+}
+
+function formatAtMentionPath(filePath) {
+  return /\s/.test(filePath) ? `@"${filePath}"` : `@${filePath}`;
+}
+
+function mergeCounts(target, extra = {}) {
+  for (const [k, v] of Object.entries(extra || {})) {
+    target[k] = (target[k] || 0) + v;
+  }
+  return target;
+}
+
+async function scanAtMentionedFiles(text, cwd, policyState, { createMaskedCopies = false } = {}) {
+  const mentions = extractAtMentionedFiles(text, cwd);
+  if (!mentions.length) {
+    return { blocked: false, files: [], counts: {}, rewrittenPrompt: text };
+  }
+
+  const hits = [];
+  const totalCounts = {};
+  let rewritten = text;
+
+  for (const item of mentions) {
+    const fRes = await scanFile(item.absPath, policyState);
+    if (!fRes.blocked) continue;
+    mergeCounts(totalCounts, fRes.counts);
+
+    let maskedPath = '';
+    if (createMaskedCopies && fRes.masked && !fRes.uncertain) {
+      maskedPath = writeMaskedTempCopy(item.absPath, fRes.masked);
+      rewritten = rewritten.replaceAll(item.mention, formatAtMentionPath(maskedPath));
+    }
+    hits.push({
+      name: path.basename(item.absPath),
+      absPath: item.absPath,
+      mention: item.mention,
+      summary: fRes.summary,
+      uncertain: Boolean(fRes.uncertain),
+      maskedPath,
+    });
+  }
+
+  return {
+    blocked: hits.length > 0,
+    files: hits,
+    counts: totalCounts,
+    rewrittenPrompt: rewritten,
+  };
+}
+
 function extractCandidateFilePath(args = {}, cwd = process.cwd()) {
   if (!args || typeof args !== 'object') return '';
   for (const k of FILE_PATH_KEYS) {
@@ -103,22 +219,36 @@ export async function evaluateHook(agent, payload = {}, policyState = loadPolicy
   const cwd = payload.cwd || process.cwd();
   const event = payload.hookEventName || payload.hook_event_name || '';
 
-  // 1) 프롬프트 제출 전 검사
+  // 1) 프롬프트 제출 전 검사 (직접 입력 텍스트 + @파일 멘션 사전 검사)
   if (agent === 'claude' && (event === 'UserPromptSubmit' || typeof payload.prompt === 'string')) {
-    const res = await scanText(payload.prompt || '', policyState);
-    if (res.blocked) {
-      recordStat('hook-claude-prompt', res.counts);
-      const msg = `[PII Agent Guard] 개인정보가 감지되어 프롬프트 전송을 차단했습니다 (${res.summary}).\n가린 문장 예시:\n${res.masked}`;
+    const promptText = payload.prompt || '';
+    const res = await scanText(promptText, policyState);
+    const atRes = await scanAtMentionedFiles(promptText, cwd, policyState, { createMaskedCopies: false });
+    if (res.blocked || atRes.blocked) {
+      const counts = mergeCounts({ ...res.counts }, atRes.counts);
+      recordStat('hook-claude-prompt', counts);
+      const reasons = [];
+      if (res.blocked) reasons.push(`프롬프트 본문(${res.summary})`);
+      for (const f of atRes.files) reasons.push(`@파일 ${f.name}(${f.summary})`);
+      const extra = res.blocked ? `\n가린 문장 예시:\n${res.masked}` : '';
+      const msg = `[PII Agent Guard] 개인정보가 감지되어 프롬프트 전송을 차단했습니다 (${reasons.join(', ')}).${extra}`;
       return { exitCode: 2, stdout: '', stderr: msg, blocked: true };
     }
     return { exitCode: 0, stdout: '', stderr: '', blocked: false };
   }
 
   if (agent === 'codex' && (event === 'UserPromptSubmit' || typeof payload.prompt === 'string')) {
-    const res = await scanText(payload.prompt || '', policyState);
-    if (res.blocked) {
-      recordStat('hook-codex-prompt', res.counts);
-      const msg = `[PII Agent Guard] 개인정보가 감지되어 프롬프트 전송을 차단했습니다 (${res.summary}).\n가린 문장 예시:\n${res.masked}`;
+    const promptText = payload.prompt || '';
+    const res = await scanText(promptText, policyState);
+    const atRes = await scanAtMentionedFiles(promptText, cwd, policyState, { createMaskedCopies: false });
+    if (res.blocked || atRes.blocked) {
+      const counts = mergeCounts({ ...res.counts }, atRes.counts);
+      recordStat('hook-codex-prompt', counts);
+      const reasons = [];
+      if (res.blocked) reasons.push(`프롬프트 본문(${res.summary})`);
+      for (const f of atRes.files) reasons.push(`@파일 ${f.name}(${f.summary})`);
+      const extra = res.blocked ? `\n가린 문장 예시:\n${res.masked}` : '';
+      const msg = `[PII Agent Guard] 개인정보가 감지되어 프롬프트 전송을 차단했습니다 (${reasons.join(', ')}).${extra}`;
       return { exitCode: 0, stdout: JSON.stringify({ decision: 'block', reason: msg }), stderr: '', blocked: true };
     }
     return { exitCode: 0, stdout: '{}', stderr: '', blocked: false };
@@ -126,13 +256,47 @@ export async function evaluateHook(agent, payload = {}, policyState = loadPolicy
 
   if (agent === 'antigravity' && event === 'PreInvocation') {
     if ((payload.invocationNum ?? 0) === 0 && payload.lastUserInput) {
-      const res = await scanText(payload.lastUserInput, policyState);
-      if (res.blocked) {
-        recordStat('hook-antigravity-prompt', res.counts);
-        const copied = action === 'mask' ? tryCopyToClipboard(res.masked) : false;
+      const userInput = payload.lastUserInput;
+      const res = await scanText(userInput, policyState);
+      const atRes = await scanAtMentionedFiles(userInput, cwd, policyState, {
+        createMaskedCopies: action === 'mask',
+      });
+
+      if (res.blocked || atRes.blocked) {
+        const counts = mergeCounts({ ...res.counts }, atRes.counts);
+        recordStat(atRes.blocked ? 'hook-antigravity-atfile' : 'hook-antigravity-prompt', counts);
+
+        // 프롬프트 본문 가림 + @파일 가린 사본 경로 치환 결합
+        let safePrompt = res.blocked ? res.masked : userInput;
+        if (action === 'mask' && atRes.blocked) {
+          for (const f of atRes.files) {
+            if (f.maskedPath) {
+              safePrompt = safePrompt.replaceAll(f.mention, formatAtMentionPath(f.maskedPath));
+            }
+          }
+        }
+
+        const reasons = [];
+        if (res.blocked) reasons.push(`직접 입력(${res.summary})`);
+        for (const f of atRes.files) reasons.push(`@파일 ${f.name}(${f.summary})`);
+
+        const allFilesMasked = atRes.files.every((f) => Boolean(f.maskedPath));
+        const canCopySafe = action === 'mask' && allFilesMasked;
+        const copied = canCopySafe ? tryCopyToClipboard(safePrompt) : false;
         const pasteKey = process.platform === 'darwin' ? 'Cmd+V' : 'Ctrl+V';
-        const clipNote = copied ? `\n(가린 문장을 클립보드에 자동 복사했습니다 — ${pasteKey}로 바로 붙여넣어 전송하세요.)` : '';
-        const msg = `[PII Agent Guard] 개인정보가 감지되어 원문 전송을 멈췄습니다 (${res.summary}).${clipNote}\n가린 문장:\n${res.masked}`;
+        const clipNote = copied ? `\n(안전한 프롬프트를 클립보드에 자동 복사했습니다 — ${pasteKey}로 바로 붙여넣어 전송하세요.)` : '';
+
+        const fileNotes = atRes.files
+          .map((f) => (f.maskedPath
+            ? `  • ${f.name} → 가린 사본 생성: ${f.maskedPath}`
+            : `  • ${f.name} → 원문 차단 (${f.summary})`))
+          .join('\n');
+        const fileSection = fileNotes ? `\n[@파일 검사 결과]\n${fileNotes}` : '';
+        const promptSection = canCopySafe
+          ? `\n안전하게 바꾼 입력:\n${safePrompt}`
+          : (res.blocked ? `\n가린 문장:\n${res.masked}` : '');
+
+        const msg = `[PII Agent Guard] 개인정보가 감지되어 원문 전송을 멈췄습니다 (${reasons.join(', ')}).${clipNote}${fileSection}${promptSection}`;
         return {
           exitCode: 0,
           stdout: JSON.stringify({
@@ -141,6 +305,7 @@ export async function evaluateHook(agent, payload = {}, policyState = loadPolicy
           }),
           stderr: '',
           blocked: true,
+          maskedFiles: atRes.files.map((f) => f.maskedPath).filter(Boolean),
         };
       }
     }

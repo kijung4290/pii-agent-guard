@@ -1,4 +1,4 @@
-# PII Agent Guard (v0.2.5)
+# PII Agent Guard (v0.2.6)
 
 **Windows · macOS (Apple Silicon / Intel) · Linux (x64 / arm64)** 지원!
 **Claude Code · Codex · Antigravity** (그리고 이를 감싸 실행하는 **Herdr · Orca · Paseo · VS Code · Antigravity IDE · Cursor · Windsurf · 터미널 · 데스크톱 앱**)에서 개인정보가 **AI 회사 서버로 전송되기 전에 내 PC에서 자동으로 가리거나 차단**하는 로컬 개인정보 필터입니다.
@@ -47,7 +47,7 @@ curl -fsSL https://raw.githubusercontent.com/kijung4290/pii-agent-guard/main/ins
 |---|---|---|---|
 | **Claude Code CLI** (구독 로그인 / API 키) | ✅ 완전 지원 | 로컬 DLP 프록시(HTTP) + Hook | 프롬프트·파일 읽기·명령 출력 모두 자동 가림전송 / 차단 |
 | **Codex CLI** (구독 로그인 / API 키) | ✅ 완전 지원 | 로컬 DLP 프록시(WebSocket + HTTP) + Hook | WebSocket 및 HTTP 폴백 모두 자동 가림전송 / 차단 |
-| **Antigravity CLI / Antigravity IDE** | ✅ 지원 (Hook + 하단 상태바) | 공식 `hooks.json` (`PreInvocation` + `PreToolUse`) + **네이티브 하단 상태바 확장** | `read_file`은 가린 사본 자동 전환, 프롬프트는 차단 + 가린 문장 클립보드 복사 *(아래 한계 참고)* |
+| **Antigravity CLI / Antigravity IDE** | ✅ 지원 (Hook + 하단 상태바) | 공식 `hooks.json` (`PreInvocation` + `PreToolUse`) + **네이티브 하단 상태바 확장** | `read_file`은 가린 사본 자동 전환, 직접 입력 프롬프트·`@파일` 멘션은 사전 검사 후 가린 사본 생성 및 안전한 입력 문장 클립보드 복사 *(아래 한계 참고)* |
 | **VS Code · Cursor · Windsurf** | ✅ 완전 지원 | **네이티브 하단 상태바 확장** + 프록시/Hook | 설치 후 해당 IDE 1회 새로고침 필요 (네이티브 상태바가 있는 창에서는 도킹 바 중복 숨김) |
 | **Herdr** (`herdr-app` / `herdr-core`) | ✅ 완전 지원 | 기존 Herdr 상태 훅 보존 + **창 하단 밀착 슬림 상태바** + `pii-guard bar` | 설치 후 실행 중인 Herdr 1회 재시작 필요 |
 | **Orca** (Git Worktree 병렬 환경) | ✅ 완전 지원 | 전역 훅 + PATH Shim + **창 하단 밀착 슬림 상태바** + `pii-guard bar` | 새 워크트리가 생겨도 전역 설정으로 동일 적용 |
@@ -60,7 +60,7 @@ curl -fsSL https://raw.githubusercontent.com/kijung4290/pii-agent-guard/main/ins
 > `가림전송`은 로컬 프록시가 글을 바꿔 보내는 방식입니다. 전역 프록시 환경변수를 끈 채 Codex 데스크톱 앱처럼 프록시를 거치지 않는 앱을 쓰면, 개인정보가 든 프롬프트와 파일 읽기를 훅이 막습니다. 가려서 보내려면 `pii-guard setup`에서 전역 프록시·CA 환경변수를 켜고 앱을 다시 시작하세요.
 
 > **Antigravity CLI / IDE의 한계 안내**
-> Google 약관의 비공개 프로토콜 역공학 금지 조항을 준수하기 위해 Antigravity 트래픽은 프록시 복호화를 하지 않고 공식 `hooks.json`만 사용합니다. 따라서 `read_file` 파일 읽기와 직접 입력 프롬프트는 보호되지만, `run_command` 명령 실행 결과(stdout)에 우연히 출력되는 개인정보까지는 막지 못합니다.
+> Google 약관의 비공개 프로토콜 역공학 금지 조항을 준수하기 위해 Antigravity 트래픽은 프록시 복호화를 하지 않고 공식 `hooks.json`만 사용합니다. 따라서 `read_file` 파일 읽기, `@파일` 멘션, 직접 입력 프롬프트는 보호되지만, `run_command` 명령 실행 결과(stdout)에 우연히 출력되는 개인정보까지는 막지 못합니다.
 
 ---
 

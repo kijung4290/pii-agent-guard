@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 
-export const APP_VERSION = '0.2.5';
+export const APP_VERSION = '0.2.6';
 export const DEFAULT_GITHUB_REPO = process.env.PII_GUARD_REPO || 'kijung4290/pii-agent-guard';
 
 let seaMod = null;

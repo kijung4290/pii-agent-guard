@@ -26,7 +26,7 @@ const {
   todayKey,
 } = await import('../src/policy.mjs');
 const { decompressBody, extractInspectableContent, isInferencePath, maskInspectableContent, splitMeta } = await import('../src/parser.mjs');
-const { evaluateHook } = await import('../src/hook.mjs');
+const { evaluateHook, extractAtMentionedFiles } = await import('../src/hook.mjs');
 const {
   computeEnvRestorePlan,
   detectInstalledEnvironment,
@@ -165,6 +165,88 @@ await test('3종 에이전트 공용 Hook: block 모드 차단 + Antigravity mas
   assert.ok(!maskedContent.includes('김민수') && !maskedContent.includes('010-2345-6789'), '원문이 남으면 안 됨');
   assert.ok(maskedContent.includes('[이름1]') && maskedContent.includes('[전화번호1]'));
   fs.unlinkSync(aMaskJson.overwrite.Path);
+});
+
+await test('@파일 멘션 사전 검사: Antigravity 가린 사본 자동 생성(조사·공백경로 포함) 및 Claude/Codex block 차단', async () => {
+  process.env.PII_GUARD_NO_CLIPBOARD = '1';
+  const workDir = path.join(tmpRoot, 'at-mention-test');
+  const subDir = path.join(workDir, '공백 폴더');
+  fs.mkdirSync(subDir, { recursive: true });
+
+  const piiCsv = path.join(workDir, '가상_상담명단.csv');
+  const spaceTxt = path.join(subDir, '가상 메모.txt');
+  const cleanTxt = path.join(workDir, '안건.txt');
+  fs.writeFileSync(piiCsv, '성명,연락처\n김민수,010-2345-6789\n', 'utf8');
+  fs.writeFileSync(spaceTxt, '박영희 선생님 010-9876-5432 상담 기록\n', 'utf8');
+  fs.writeFileSync(cleanTxt, '이번 주 회의 안건: 행사 일정 조율\n', 'utf8');
+
+  // 1) 파싱 정확도: 조사 붙은 경로, 공백 따옴표 경로 인식 / 이메일·존재하지 않는 @토큰 제외
+  const parsed = extractAtMentionedFiles('user@example.com 말고 @가상_상담명단.csv를 보고 @"공백 폴더/가상 메모.txt"와 @없는파일.txt 비교해줘', workDir);
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].absPath, piiCsv);
+  assert.equal(parsed[1].absPath, spaceTxt);
+
+  // 2) Antigravity mask 모드: @파일에 개인정보가 있으면 원문 전송 중지 + 가린 사본 생성 + @사본경로 안내
+  setAction('mask');
+  const stMask = loadPolicy();
+  const agyAt = await evaluateHook('antigravity', {
+    hookEventName: 'PreInvocation',
+    invocationNum: 0,
+    cwd: workDir,
+    lastUserInput: '@가상_상담명단.csv를 보고 @"공백 폴더/가상 메모.txt" 요약해줘',
+  }, stMask);
+  assert.equal(agyAt.blocked, true);
+  assert.equal(agyAt.maskedFiles.length, 2);
+  const agyMsg = JSON.parse(agyAt.stdout).injectSteps[0].errorMessage.userMessage;
+  assert.ok(agyMsg.includes('가상_상담명단.csv') && agyMsg.includes('가상 메모.txt'));
+  for (const mf of agyAt.maskedFiles) {
+    assert.ok(fs.existsSync(mf), '가린 사본 파일 존재 확인');
+    const txt = fs.readFileSync(mf, 'utf8');
+    assert.ok(!txt.includes('김민수') && !txt.includes('박영희') && !txt.includes('010-2345-6789'));
+    assert.ok(txt.includes('[이름1]') && txt.includes('[전화번호1]'));
+    assert.ok(agyMsg.includes(mf), '안내 메시지에 가린 사본 경로 포함');
+    fs.unlinkSync(mf);
+  }
+
+  // 3) 깨끗한 @파일과 없는 @파일은 오탐 차단 없이 통과
+  const agyClean = await evaluateHook('antigravity', {
+    hookEventName: 'PreInvocation',
+    invocationNum: 0,
+    cwd: workDir,
+    lastUserInput: '@안건.txt와 @types/node 참고해서 정리해줘',
+  }, stMask);
+  assert.equal(agyClean.blocked, false);
+
+  // 4) block 모드: Antigravity·Claude·Codex 모두 사본 생성 없이 즉시 차단
+  setAction('block');
+  const stBlock = loadPolicy();
+  const agyBlk = await evaluateHook('antigravity', {
+    hookEventName: 'PreInvocation',
+    invocationNum: 0,
+    cwd: workDir,
+    lastUserInput: '@가상_상담명단.csv 정리해줘',
+  }, stBlock);
+  assert.equal(agyBlk.blocked, true);
+  assert.equal(agyBlk.maskedFiles.length, 0);
+
+  const claudeBlk = await evaluateHook('claude', {
+    hookEventName: 'UserPromptSubmit',
+    cwd: workDir,
+    prompt: '@가상_상담명단.csv 분석해줘',
+  }, stBlock);
+  assert.equal(claudeBlk.blocked, true);
+  assert.equal(claudeBlk.exitCode, 2);
+  assert.ok(claudeBlk.stderr.includes('가상_상담명단.csv'));
+
+  const codexBlk = await evaluateHook('codex', {
+    hookEventName: 'UserPromptSubmit',
+    cwd: workDir,
+    prompt: '@가상_상담명단.csv 분석해줘',
+  }, stBlock);
+  assert.equal(codexBlk.blocked, true);
+  assert.equal(JSON.parse(codexBlk.stdout).decision, 'block');
+
+  setAction('mask');
 });
 
 await test('설치기 비파괴적 병합: 기존 Herdr 상태 훅 보존 및 uninstall 정밀 제거', async () => {
