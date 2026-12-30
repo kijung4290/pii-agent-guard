@@ -440,27 +440,83 @@ export function uninstallLoginAutoStart() {
   }
 }
 
+const VSCODE_EXT_ID = 'local.pii-agent-guard-statusbar';
+const VSCODE_EXT_VER = '0.1.0';
+const VSCODE_EXT_FOLDER = `${VSCODE_EXT_ID}-${VSCODE_EXT_VER}`;
+
+function toVscodePosixPath(winPath) {
+  const norm = winPath.replace(/\\/g, '/');
+  if (/^[A-Za-z]:\//.test(norm)) {
+    return `/${norm[0].toLowerCase()}${norm.slice(1)}`;
+  }
+  return norm;
+}
+
 export function installVscodeExtension(paths) {
   const srcDir = path.join(PACKAGE_ROOT, 'vscode-extension');
   const extRoot = path.join(paths.userHome, '.vscode', 'extensions');
   if (!fs.existsSync(extRoot)) return null;
   if (!isStandaloneExe() && !fs.existsSync(srcDir)) return null;
-  const destDir = path.join(extRoot, 'local.pii-agent-guard-statusbar-0.1.0');
+  const destDir = path.join(extRoot, VSCODE_EXT_FOLDER);
   fs.mkdirSync(destDir, { recursive: true });
   for (const name of ['package.json', 'extension.js']) {
     const content = readAssetText(`vscode/${name}`, path.join(srcDir, name));
     fs.writeFileSync(path.join(destDir, name), content, 'utf8');
   }
+
+  // 최신 VS Code는 extensions.json에 등록되어 있어야 로컬 확장을 인식·로드한다.
+  const extJsonFile = path.join(extRoot, 'extensions.json');
+  try {
+    const list = fs.existsSync(extJsonFile) ? JSON.parse(fs.readFileSync(extJsonFile, 'utf8')) : [];
+    const filtered = Array.isArray(list) ? list.filter((e) => e?.identifier?.id !== VSCODE_EXT_ID) : [];
+    filtered.push({
+      identifier: { id: VSCODE_EXT_ID },
+      version: VSCODE_EXT_VER,
+      location: {
+        $mid: 1,
+        path: toVscodePosixPath(destDir),
+        scheme: 'file',
+      },
+      relativeLocation: VSCODE_EXT_FOLDER,
+      metadata: {
+        isApplicationScoped: false,
+        isMachineScoped: false,
+        isBuiltin: false,
+        installedTimestamp: Date.now(),
+        pinned: false,
+        source: 'vsix',
+      },
+    });
+    fs.writeFileSync(extJsonFile, JSON.stringify(filtered), 'utf8');
+  } catch {
+    // extensions.json 갱신 실패 시에도 파일 설치는 유지
+  }
+
   return destDir;
 }
 
 export function uninstallVscodeExtension(paths) {
-  const destDir = path.join(paths.userHome, '.vscode', 'extensions', 'local.pii-agent-guard-statusbar-0.1.0');
+  const extRoot = path.join(paths.userHome, '.vscode', 'extensions');
+  const destDir = path.join(extRoot, VSCODE_EXT_FOLDER);
+  let removed = false;
   if (fs.existsSync(destDir)) {
     fs.rmSync(destDir, { recursive: true, force: true });
-    return true;
+    removed = true;
   }
-  return false;
+  const extJsonFile = path.join(extRoot, 'extensions.json');
+  if (fs.existsSync(extJsonFile)) {
+    try {
+      const list = JSON.parse(fs.readFileSync(extJsonFile, 'utf8'));
+      if (Array.isArray(list)) {
+        const filtered = list.filter((e) => e?.identifier?.id !== VSCODE_EXT_ID);
+        if (filtered.length !== list.length) {
+          fs.writeFileSync(extJsonFile, JSON.stringify(filtered), 'utf8');
+          removed = true;
+        }
+      }
+    } catch {}
+  }
+  return removed;
 }
 
 export function initAll({ mode, port, setUserEnv = false, autostart = false } = {}) {

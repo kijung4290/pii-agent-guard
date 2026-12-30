@@ -10,6 +10,40 @@ Add-Type -AssemblyName WindowsBase
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
+# Win32 API: Herdr / VS Code / Orca / Paseo / 터미널 창 안쪽 모서리에 자동 도킹
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class PiiWin32 {
+  [StructLayout(LayoutKind.Sequential)]
+  public struct RECT {
+    public int Left;
+    public int Top;
+    public int Right;
+    public int Bottom;
+  }
+
+  [DllImport("user32.dll")]
+  public static extern IntPtr GetForegroundWindow();
+
+  [DllImport("user32.dll")]
+  public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+  [DllImport("user32.dll")]
+  public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+  [DllImport("user32.dll")]
+  public static extern bool IsIconic(IntPtr hWnd);
+
+  [DllImport("user32.dll")]
+  public static extern bool IsWindowVisible(IntPtr hWnd);
+
+  [DllImport("user32.dll")]
+  public static extern uint GetDpiForWindow(IntPtr hWnd);
+}
+"@
+
 # 단일 인스턴스 보장 (PID 파일 + 프로세스 정리)
 $widgetPidFile = Join-Path $DataDir 'widget.pid'
 if (Test-Path $widgetPidFile) {
@@ -91,7 +125,7 @@ function Read-GuardState {
         AllowsTransparency="True"
         Background="Transparent"
         Topmost="True"
-        ShowInTaskbar="True"
+        ShowInTaskbar="False"
         ResizeMode="NoResize"
         SizeToContent="WidthAndHeight">
   <Window.Resources>
@@ -208,6 +242,107 @@ $script:currentState = Read-GuardState
 $script:latestUpdate = $null
 $script:collapsed = $false
 $script:allowHideToTray = $false
+$script:dockToApps = $true
+$script:dockCorner = 'BottomRight' # BottomRight | TopRight
+$script:lastTargetHwnd = [IntPtr]::Zero
+$script:dockProcesses = @('herdr-app','herdr','code','code - insiders','orca','paseo','antigravity','cursor','windowsterminal','wt','powershell','pwsh')
+
+$dockPrefFile = Join-Path $DataDir 'widget-dock.json'
+if (Test-Path $dockPrefFile) {
+  try {
+    $dp = Get-Content -Path $dockPrefFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($null -ne $dp.dockToApps) { $script:dockToApps = [bool]$dp.dockToApps }
+    if ($dp.dockCorner) { $script:dockCorner = [string]$dp.dockCorner }
+  } catch {}
+}
+
+function Save-DockPref {
+  try {
+    @{ dockToApps = $script:dockToApps; dockCorner = $script:dockCorner } | ConvertTo-Json | Set-Content -Path $dockPrefFile -Encoding UTF8
+  } catch {}
+}
+
+function Sync-AppDock {
+  if ($script:allowHideToTray) { return }
+  if (-not $script:dockToApps) {
+    if (-not $window.IsVisible) { $window.Show() }
+    if ($window.WindowState -eq [System.Windows.WindowState]::Minimized) {
+      $window.WindowState = [System.Windows.WindowState]::Normal
+    }
+    $window.Topmost = $true
+    return
+  }
+
+  $fg = [PiiWin32]::GetForegroundWindow()
+  if ($fg -eq [IntPtr]::Zero) { return }
+
+  $selfHandle = (New-Object System.Windows.Interop.WindowInteropHelper($window)).Handle
+  # 위젯 자체(또는 설정/기록 팝업)가 포커스일 때는 현재 도킹 상태 유지
+  $fgPid = [uint32]0
+  [PiiWin32]::GetWindowThreadProcessId($fg, [ref]$fgPid) | Out-Null
+  if ($fg -eq $selfHandle -or $fgPid -eq $PID) {
+    if ($script:lastTargetHwnd -ne [IntPtr]::Zero -and [PiiWin32]::IsWindowVisible($script:lastTargetHwnd) -and -not [PiiWin32]::IsIconic($script:lastTargetHwnd)) {
+      $fg = $script:lastTargetHwnd
+    } else {
+      return
+    }
+  } else {
+    $procName = ''
+    try { $procName = (Get-Process -Id $fgPid -ErrorAction Stop).ProcessName.ToLower() } catch {}
+    if (-not ($script:dockProcesses -contains $procName)) {
+      # 바탕화면이나 일반 앱(크롬·탐색기 등)일 때는 위젯을 숨김 (바탕화면에 둥둥 안 떠 있음)
+      if ($window.IsVisible) { $window.Hide() }
+      return
+    }
+    $script:lastTargetHwnd = $fg
+  }
+
+  if ([PiiWin32]::IsIconic($fg) -or -not [PiiWin32]::IsWindowVisible($fg)) {
+    if ($window.IsVisible) { $window.Hide() }
+    return
+  }
+
+  $rect = New-Object PiiWin32+RECT
+  if (-not [PiiWin32]::GetWindowRect($fg, [ref]$rect)) { return }
+  $wPx = $rect.Right - $rect.Left
+  $hPx = $rect.Bottom - $rect.Top
+  if ($wPx -lt 300 -or $hPx -lt 150) { return }
+
+  $dpi = 96.0
+  try {
+    $d = [PiiWin32]::GetDpiForWindow($fg)
+    if ($d -gt 0) { $dpi = [double]$d }
+  } catch {}
+  $scale = $dpi / 96.0
+
+  $leftDip   = $rect.Left / $scale
+  $topDip    = $rect.Top / $scale
+  $rightDip  = $rect.Right / $scale
+  $bottomDip = $rect.Bottom / $scale
+
+  $ww = if ($window.ActualWidth -gt 40) { $window.ActualWidth } else { 490 }
+  $wh = if ($window.ActualHeight -gt 20) { $window.ActualHeight } else { 52 }
+
+  if ($script:dockCorner -eq 'TopRight') {
+    $targetLeft = [Math]::Max($leftDip + 12, $rightDip - $ww - 150)
+    $targetTop  = $topDip + 36
+  } else {
+    $targetLeft = [Math]::Max($leftDip + 12, $rightDip - $ww - 18)
+    $targetTop  = [Math]::Max($topDip + 40, $bottomDip - $wh - 32)
+  }
+
+  if (-not $window.IsVisible) {
+    $window.Show()
+  }
+  if ($window.WindowState -eq [System.Windows.WindowState]::Minimized) {
+    $window.WindowState = [System.Windows.WindowState]::Normal
+  }
+  if ([Math]::Abs($window.Left - $targetLeft) -gt 2 -or [Math]::Abs($window.Top - $targetTop) -gt 2) {
+    $window.Left = $targetLeft
+    $window.Top  = $targetTop
+  }
+  $window.Topmost = $true
+}
 
 function Set-DefaultPosition {
   $wa = [System.Windows.SystemParameters]::WorkArea
@@ -732,6 +867,8 @@ $script:trayIcon.Visible = $true
 
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
 $mShow   = $menu.Items.Add('위젯 보이기 / 트레이로 숨기기')
+$mDock   = $menu.Items.Add('표시 방식 전환: 앱 창 안 도킹 ↔ 항상 화면 고정')
+$mCorner = $menu.Items.Add('도킹 위치 전환: 앱 오른쪽 아래 ↔ 앱 오른쪽 위')
 $mToggle = $menu.Items.Add('보호 켜기 / 끄기')
 $mAction = $menu.Items.Add('가림전송 / 전송차단 전환')
 $mHelp   = $menu.Items.Add('사용방법 도움말')
@@ -752,6 +889,21 @@ $mShow.Add_Click({
     $window.Topmost = $true
     $window.Activate() | Out-Null
   }
+})
+$mDock.Add_Click({
+  $script:dockToApps = -not $script:dockToApps
+  Save-DockPref
+  if (-not $script:dockToApps) {
+    $script:allowHideToTray = $false
+    Set-DefaultPosition
+    $window.Show()
+  }
+  Sync-AppDock
+})
+$mCorner.Add_Click({
+  $script:dockCorner = if ($script:dockCorner -eq 'BottomRight') { 'TopRight' } else { 'BottomRight' }
+  Save-DockPref
+  Sync-AppDock
 })
 $mToggle.Add_Click({
   if ($script:currentState.enabled) { Invoke-GuardCli @('off') | Out-Null } else { Invoke-GuardCli @('on') | Out-Null }
@@ -799,6 +951,12 @@ $timer.Interval = [TimeSpan]::FromSeconds(2)
 $timer.Add_Tick({ Render-State })
 $timer.Start()
 
+# Herdr / VS Code / Orca / 터미널 창 이동·전환을 부드럽게 따라가는 도킹 타이머 (150ms)
+$dockTimer = New-Object System.Windows.Threading.DispatcherTimer
+$dockTimer.Interval = [TimeSpan]::FromMilliseconds(150)
+$dockTimer.Add_Tick({ Sync-AppDock })
+$dockTimer.Start()
+
 # 3시간마다 GitHub 릴리스 자동 업데이트 확인 (시작 후 10초 뒤 1회)
 $updateTimer = New-Object System.Windows.Threading.DispatcherTimer
 $updateTimer.Interval = [TimeSpan]::FromSeconds(10)
@@ -809,8 +967,10 @@ $updateTimer.Add_Tick({
 $updateTimer.Start()
 
 Render-State
+$window.Add_Loaded({ Sync-AppDock })
 $window.Add_Closed({
   $timer.Stop()
+  $dockTimer.Stop()
   $updateTimer.Stop()
   if ($script:trayIcon) {
     $script:trayIcon.Visible = $false
