@@ -101,6 +101,7 @@ export function installClaudeConfig(paths, proxyUrl, ca) {
   data.env.NO_PROXY = NO_PROXY_VALUE;
   data.env.NODE_EXTRA_CA_CERTS = ca.caCertFile;
   data.env.SSL_CERT_FILE = ca.caBundleFile;
+  data.env.CODEX_CA_CERTIFICATE = ca.caBundleFile;
 
   ensureDir(paths.claudeSettings);
   fs.writeFileSync(paths.claudeSettings, JSON.stringify(data, null, 2), 'utf8');
@@ -124,7 +125,7 @@ export function uninstallClaudeConfig(paths) {
   }
 
   if (data.env && typeof data.env === 'object') {
-    for (const key of ['HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE']) {
+    for (const key of ['HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'CODEX_CA_CERTIFICATE']) {
       const val = String(data.env[key] || '');
       if (
         val.startsWith('http://127.0.0.1:')
@@ -230,6 +231,7 @@ export function installShims(paths, proxyUrl, ca, commands = ['claude', 'codex']
         `set "NO_PROXY=${NO_PROXY_VALUE}"`,
         `set "NODE_EXTRA_CA_CERTS=${ca.caCertFile}"`,
         `set "SSL_CERT_FILE=${ca.caBundleFile}"`,
+        `set "CODEX_CA_CERTIFICATE=${ca.caBundleFile}"`,
         `set "SHIM_DIR=${paths.shimsDir}"`,
         `for /f "delims=" %%I in ('where ${name}.exe ${name}.cmd ${name}.bat 2^>nul') do (`,
         '  echo %%~dpI | findstr /I /C:"%SHIM_DIR%" >nul',
@@ -253,6 +255,7 @@ export function installShims(paths, proxyUrl, ca, commands = ['claude', 'codex']
         `$env:NO_PROXY = '${NO_PROXY_VALUE}'`,
         `$env:NODE_EXTRA_CA_CERTS = '${ca.caCertFile.replace(/'/g, "''")}'`,
         `$env:SSL_CERT_FILE = '${ca.caBundleFile.replace(/'/g, "''")}'`,
+        `$env:CODEX_CA_CERTIFICATE = '${ca.caBundleFile.replace(/'/g, "''")}'`,
         `$shimDir = '${paths.shimsDir.replace(/'/g, "''")}'`,
         `$targets = @(where.exe ${name}.exe ${name}.cmd ${name}.bat 2>$null | Where-Object { $_ -and -not $_.ToLower().StartsWith($shimDir.ToLower()) })`,
         `if ($targets.Count -eq 0) { [Console]::Error.WriteLine('[PII Agent Guard] 원본 ${name} 실행 파일을 찾을 수 없습니다.'); exit 127 }`,
@@ -333,6 +336,7 @@ export function applyWindowsUserEnv(paths, proxyUrl, ca) {
     `[Environment]::SetEnvironmentVariable('NO_PROXY', '${NO_PROXY_VALUE}', 'User')`,
     `[Environment]::SetEnvironmentVariable('NODE_EXTRA_CA_CERTS', '${ca.caCertFile.replace(/'/g, "''")}', 'User')`,
     `[Environment]::SetEnvironmentVariable('SSL_CERT_FILE', '${ca.caBundleFile.replace(/'/g, "''")}', 'User')`,
+    `[Environment]::SetEnvironmentVariable('CODEX_CA_CERTIFICATE', '${ca.caBundleFile.replace(/'/g, "''")}', 'User')`,
   ].join('; ');
   execFileSync('powershell', ['-NoProfile', '-Command', ps], { stdio: 'pipe' });
   return { applied: true };
@@ -344,7 +348,7 @@ export function removeWindowsUserEnv(paths) {
     `$shims = '${paths.shimsDir.replace(/'/g, "''")}'`,
     `$cur = [Environment]::GetEnvironmentVariable('Path', 'User')`,
     `if ($cur) { $parts = $cur -split ';' | Where-Object { $_ -and ($_ -ne $shims) }; [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'User') }`,
-    `foreach ($k in @('HTTPS_PROXY','HTTP_PROXY','NO_PROXY','NODE_EXTRA_CA_CERTS','SSL_CERT_FILE')) {`,
+    `foreach ($k in @('HTTPS_PROXY','HTTP_PROXY','NO_PROXY','NODE_EXTRA_CA_CERTS','SSL_CERT_FILE','CODEX_CA_CERTIFICATE')) {`,
     `  $v = [Environment]::GetEnvironmentVariable($k, 'User')`,
     `  if ($v -and ($v.StartsWith('http://127.0.0.1:') -or $v -eq '${NO_PROXY_VALUE}' -or $v.Contains('pii-agent-guard'))) {`,
     `    [Environment]::SetEnvironmentVariable($k, $null, 'User')`,

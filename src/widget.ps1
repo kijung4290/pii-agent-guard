@@ -245,7 +245,7 @@ $script:allowHideToTray = $false
 $script:dockToApps = $true
 $script:dockCorner = 'BottomRight' # BottomRight | TopRight
 $script:lastTargetHwnd = [IntPtr]::Zero
-$script:dockProcesses = @('herdr-app','herdr','code','code - insiders','orca','paseo','antigravity','cursor','windowsterminal','wt','powershell','pwsh')
+$script:dockProcesses = @('herdr-app','herdr','code','code - insiders','orca','paseo','antigravity','antigravity-ide','claude','codex','cursor','windowsterminal','wt','powershell','pwsh')
 
 $dockPrefFile = Join-Path $DataDir 'widget-dock.json'
 if (Test-Path $dockPrefFile) {
