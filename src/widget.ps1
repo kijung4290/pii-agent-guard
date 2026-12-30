@@ -341,7 +341,8 @@ function Sync-AppDock {
     $window.Left = $targetLeft
     $window.Top  = $targetTop
   }
-  $window.Topmost = $true
+  # Electron/Tauri 앱(Herdr·VS Code)이 포커스를 잡을 때 가리지 않도록 Topmost 유지
+  if (-not $window.Topmost) { $window.Topmost = $true }
 }
 
 function Set-DefaultPosition {
@@ -925,7 +926,9 @@ $mReset.Add_Click({
   $window.WindowState = [System.Windows.WindowState]::Normal
   $window.Topmost = $true
 })
+$script:isExiting = $false
 $mExit.Add_Click({
+  $script:isExiting = $true
   $script:trayIcon.Visible = $false
   $script:trayIcon.Dispose()
   $window.Close()
@@ -977,6 +980,10 @@ $window.Add_Closed({
     $script:trayIcon.Dispose()
   }
   Remove-Item -Path $widgetPidFile -Force -ErrorAction SilentlyContinue
+  [System.Windows.Threading.Dispatcher]::CurrentDispatcher.InvokeShutdown()
 })
 
-$window.ShowDialog() | Out-Null
+# ShowDialog()는 Hide() 호출 시 즉시 종료되므로, 비모달 Show() + Dispatcher 루프 사용
+$window.Show()
+Sync-AppDock
+[System.Windows.Threading.Dispatcher]::Run()
