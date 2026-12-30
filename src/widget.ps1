@@ -1,7 +1,8 @@
 ﻿param(
   [Parameter(Mandatory=$true)][string]$CliBin,
   [string]$EntryPath = '',
-  [Parameter(Mandatory=$true)][string]$DataDir
+  [Parameter(Mandatory=$true)][string]$DataDir,
+  [switch]$OpenSetup
 )
 
 Add-Type -AssemblyName PresentationFramework
@@ -10,7 +11,8 @@ Add-Type -AssemblyName WindowsBase
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-# Win32 API: Herdr / VS Code / Orca / Paseo / 터미널 창 안쪽 모서리에 자동 도킹
+# Win32 + DWM API: Windows 10/11 투명 그림자 테두리를 제외한 실제 창 프레임 좌표를 구해
+# Herdr / Orca / Paseo / Claude Desktop / Codex / 터미널 창 맨 아래에 VS Code 상태바처럼 정밀 밀착 도킹
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
@@ -30,6 +32,9 @@ public static class PiiWin32 {
   [DllImport("user32.dll")]
   public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
 
+  [DllImport("dwmapi.dll")]
+  public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
+
   [DllImport("user32.dll")]
   public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
@@ -41,6 +46,15 @@ public static class PiiWin32 {
 
   [DllImport("user32.dll")]
   public static extern uint GetDpiForWindow(IntPtr hWnd);
+
+  public static bool GetVisibleWindowRect(IntPtr hWnd, out RECT rect) {
+    const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+    int hr = DwmGetWindowAttribute(hWnd, DWMWA_EXTENDED_FRAME_BOUNDS, out rect, Marshal.SizeOf(typeof(RECT)));
+    if (hr == 0 && (rect.Right - rect.Left) > 50 && (rect.Bottom - rect.Top) > 50) {
+      return true;
+    }
+    return GetWindowRect(hWnd, out rect);
+  }
 }
 "@
 
@@ -57,9 +71,10 @@ if (Test-Path $widgetPidFile) {
 }
 Set-Content -Path $widgetPidFile -Value $PID -Encoding ASCII
 
-$policyFile  = Join-Path $DataDir 'policy.json'
-$runtimeFile = Join-Path $DataDir 'runtime.json'
-$posFile     = Join-Path $DataDir 'widget-pos.json'
+$policyFile   = Join-Path $DataDir 'policy.json'
+$runtimeFile  = Join-Path $DataDir 'runtime.json'
+$posFile      = Join-Path $DataDir 'widget-pos.json'
+$dockPrefFile = Join-Path $DataDir 'widget-dock.json'
 
 function Invoke-GuardCli {
   param([string[]]$CliArgs)
@@ -76,7 +91,7 @@ function Invoke-GuardCli {
   $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
   $p = [System.Diagnostics.Process]::Start($psi)
   $out = $p.StandardOutput.ReadToEnd()
-  $p.WaitForExit(20000) | Out-Null
+  $p.WaitForExit(25000) | Out-Null
   return $out
 }
 
@@ -120,7 +135,7 @@ function Read-GuardState {
 [xml]$xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="PII 필터 위젯"
+        Title="PII 필터 상태바"
         WindowStyle="None"
         AllowsTransparency="True"
         Background="Transparent"
@@ -151,78 +166,164 @@ function Read-GuardState {
         </Setter.Value>
       </Setter>
     </Style>
+
+    <Style x:Key="StatusBarBtn" TargetType="Button">
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="FontFamily" Value="Malgun Gothic"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="Height" Value="22"/>
+      <Setter Property="Padding" Value="6,0,6,0"/>
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Foreground" Value="#FFE4E4E7"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="3" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Bd" Property="Background" Value="#33FFFFFF"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
   </Window.Resources>
 
-  <Border x:Name="CardBorder"
-          CornerRadius="18"
-          Background="#F7111827"
-          BorderBrush="#FF10B981"
-          BorderThickness="1.8"
-          Padding="10,7,8,7"
-          Margin="6">
-    <Border.Effect>
-      <DropShadowEffect Color="#66000000" BlurRadius="12" ShadowDepth="2" Opacity="0.45"/>
-    </Border.Effect>
-    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-      <!-- 드래그 핸들 -->
-      <StackPanel x:Name="DragHandle" Orientation="Horizontal" VerticalAlignment="Center" Cursor="SizeAll" Margin="0,0,8,0" ToolTip="끌어서 원하는 위치로 이동">
-        <Ellipse x:Name="StatusDot" Width="9" Height="9" Fill="#FF10B981" VerticalAlignment="Center" Margin="0,0,6,0"/>
-        <TextBlock Text="PII 필터" Foreground="#FFF9FAFB" FontFamily="Malgun Gothic" FontSize="12" FontWeight="Bold" VerticalAlignment="Center"/>
+  <Grid>
+    <!-- 1) VS Code 하단 상태바 스타일 (기본 — Herdr·Orca·Claude·Codex·터미널 창 맨 아래 밀착) -->
+    <Border x:Name="StatusBarRoot"
+            Height="24"
+            CornerRadius="4,4,0,0"
+            Background="#F518181B"
+            BorderBrush="#FF10B981"
+            BorderThickness="1,1.5,1,0"
+            Padding="5,0,4,0"
+            Margin="0">
+      <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+        <!-- 원클릭 ON/OFF 상태 버튼 -->
+        <Button x:Name="SbToggleBtn" Style="{StaticResource StatusBarBtn}" Padding="5,0,7,0"
+                ToolTip="클릭해서 개인정보 보호 켜기(ON) / 끄기(OFF) (드래그: 이동)">
+          <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+            <Ellipse x:Name="SbDot" Width="7" Height="7" Fill="#FF10B981" VerticalAlignment="Center" Margin="0,0,5,0"/>
+            <TextBlock x:Name="SbStatusTxt" Text="PII ON" Foreground="#FF34D399" FontFamily="Malgun Gothic" FontSize="11" FontWeight="Bold" VerticalAlignment="Center"/>
+          </StackPanel>
+        </Button>
+
+        <StackPanel x:Name="SbExtraPanel" Orientation="Horizontal" VerticalAlignment="Center">
+          <TextBlock Text="·" Foreground="#FF52525B" VerticalAlignment="Center" Margin="1,0,1,0"/>
+          <Button x:Name="SbActionBtn" Style="{StaticResource StatusBarBtn}" Content="가림전송" Foreground="#FF93C5FD" FontWeight="SemiBold"
+                  ToolTip="클릭해서 가림전송 / 전송차단 전환"/>
+          <TextBlock Text="·" Foreground="#FF52525B" VerticalAlignment="Center" Margin="1,0,1,0"/>
+          <Button x:Name="SbModeBtn" Style="{StaticResource StatusBarBtn}" Content="사회복지" Foreground="#FFE4E4E7"
+                  ToolTip="클릭해서 보호 모드 순환 전환 (사회복지 / 엄격 / 일반)"/>
+          <TextBlock Text="·" Foreground="#FF52525B" VerticalAlignment="Center" Margin="1,0,1,0"/>
+          <Button x:Name="SbRecentBtn" Style="{StaticResource StatusBarBtn}" Content="기록 0" Foreground="#FFFDE68A"
+                  ToolTip="최근 5분간 가림·차단 내역 보기 및 가린 문장 복사"/>
+          <Button x:Name="SbUpdateBtn" Style="{StaticResource StatusBarBtn}" Content="새버전" Foreground="#FFFDBA74" FontWeight="Bold" Visibility="Collapsed"
+                  ToolTip="새 버전이 있습니다 — 클릭해서 실시간 업데이트"/>
+          <TextBlock Text="|" Foreground="#FF3F3F46" VerticalAlignment="Center" Margin="2,0,2,0"/>
+          <Button x:Name="SbEnvBtn" Style="{StaticResource StatusBarBtn}" Content="환경" Foreground="#FFA1A1AA"
+                  ToolTip="사용 환경 · 환경변수 · IDE/도킹 설정 열기"/>
+          <Button x:Name="SbSettingsBtn" Style="{StaticResource StatusBarBtn}" Content="규칙" Foreground="#FFA1A1AA"
+                  ToolTip="꼭 막을 말 · 예외 단어 · 이미지 차단 설정"/>
+          <Button x:Name="SbHelpBtn" Style="{StaticResource StatusBarBtn}" Content="?" Width="20" Padding="0" Foreground="#FFA1A1AA" FontWeight="Bold"
+                  ToolTip="사용방법 도움말 보기"/>
+        </StackPanel>
+
+        <Button x:Name="SbCollapseBtn" Style="{StaticResource StatusBarBtn}" Content="◀" Width="18" Padding="0" Foreground="#FF71717A"
+                ToolTip="작게 접기 / 펼치기"/>
       </StackPanel>
+    </Border>
 
-      <!-- 진짜 슬라이드 토글 스위치 (누가 봐도 토글 버튼) -->
-      <Border x:Name="ToggleTrack" Width="58" Height="26" CornerRadius="13" Background="#FF059669" Cursor="Hand" Margin="0,0,7,0"
-              ToolTip="클릭해서 개인정보 보호 켜기(ON) / 끄기(OFF)">
-        <Grid>
-          <TextBlock x:Name="ToggleLabel" Text="ON" Foreground="#FFFFFFFF" FontFamily="Malgun Gothic" FontSize="10.5" FontWeight="Bold"
-                     VerticalAlignment="Center" HorizontalAlignment="Left" Margin="9,0,0,0"/>
-          <Ellipse x:Name="ToggleKnob" Width="20" Height="20" Fill="#FFFFFFFF" VerticalAlignment="Center" HorizontalAlignment="Right" Margin="3,0,3,0">
-            <Ellipse.Effect>
-              <DropShadowEffect Color="#55000000" BlurRadius="4" ShadowDepth="1" Opacity="0.5"/>
-            </Ellipse.Effect>
-          </Ellipse>
-        </Grid>
-      </Border>
+    <!-- 2) 기존 둥근 플로팅 슬라이드 카드 스타일 (언제든 전환 가능) -->
+    <Border x:Name="CardBorder"
+            Visibility="Collapsed"
+            CornerRadius="18"
+            Background="#F7111827"
+            BorderBrush="#FF10B981"
+            BorderThickness="1.8"
+            Padding="10,7,8,7"
+            Margin="6">
+      <Border.Effect>
+        <DropShadowEffect Color="#66000000" BlurRadius="12" ShadowDepth="2" Opacity="0.45"/>
+      </Border.Effect>
+      <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+        <StackPanel x:Name="DragHandle" Orientation="Horizontal" VerticalAlignment="Center" Cursor="SizeAll" Margin="0,0,8,0" ToolTip="끌어서 원하는 위치로 이동">
+          <Ellipse x:Name="StatusDot" Width="9" Height="9" Fill="#FF10B981" VerticalAlignment="Center" Margin="0,0,6,0"/>
+          <TextBlock Text="PII 필터" Foreground="#FFF9FAFB" FontFamily="Malgun Gothic" FontSize="12" FontWeight="Bold" VerticalAlignment="Center"/>
+        </StackPanel>
 
-      <!-- 접기/펼치기 대상 세부 컨트롤 영역 -->
-      <StackPanel x:Name="ExtraPanel" Orientation="Horizontal" VerticalAlignment="Center">
-        <Button x:Name="ActionBtn" Style="{StaticResource ChipBtn}" Content="가림전송" Margin="0,0,5,0"
-                Foreground="#FFEFF6FF" Background="#FF1D4ED8" FontWeight="SemiBold"
-                ToolTip="클릭해서 가림전송 / 전송차단 전환"/>
+        <Border x:Name="ToggleTrack" Width="58" Height="26" CornerRadius="13" Background="#FF059669" Cursor="Hand" Margin="0,0,7,0"
+                ToolTip="클릭해서 개인정보 보호 켜기(ON) / 끄기(OFF)">
+          <Grid>
+            <TextBlock x:Name="ToggleLabel" Text="ON" Foreground="#FFFFFFFF" FontFamily="Malgun Gothic" FontSize="10.5" FontWeight="Bold"
+                       VerticalAlignment="Center" HorizontalAlignment="Left" Margin="9,0,0,0"/>
+            <Ellipse x:Name="ToggleKnob" Width="20" Height="20" Fill="#FFFFFFFF" VerticalAlignment="Center" HorizontalAlignment="Right" Margin="3,0,3,0">
+              <Ellipse.Effect>
+                <DropShadowEffect Color="#55000000" BlurRadius="4" ShadowDepth="1" Opacity="0.5"/>
+              </Ellipse.Effect>
+            </Ellipse>
+          </Grid>
+        </Border>
 
-        <Button x:Name="ModeBtn" Style="{StaticResource ChipBtn}" Content="사회복지" Margin="0,0,5,0"
-                Foreground="#FFE5E7EB" Background="#FF374151"
-                ToolTip="클릭해서 보호 모드 전환 (사회복지 / 엄격 / 일반)"/>
+        <StackPanel x:Name="ExtraPanel" Orientation="Horizontal" VerticalAlignment="Center">
+          <Button x:Name="ActionBtn" Style="{StaticResource ChipBtn}" Content="가림전송" Margin="0,0,5,0"
+                  Foreground="#FFEFF6FF" Background="#FF1D4ED8" FontWeight="SemiBold"
+                  ToolTip="클릭해서 가림전송 / 전송차단 전환"/>
 
-        <Button x:Name="RecentBtn" Style="{StaticResource ChipBtn}" Content="기록 0" Margin="0,0,4,0"
-                Foreground="#FFFDE68A" Background="#FF374151"
-                ToolTip="최근 5분간 가림·차단 내역 및 가린 문장 복사"/>
+          <Button x:Name="ModeBtn" Style="{StaticResource ChipBtn}" Content="사회복지" Margin="0,0,5,0"
+                  Foreground="#FFE5E7EB" Background="#FF374151"
+                  ToolTip="클릭해서 보호 모드 전환 (사회복지 / 엄격 / 일반)"/>
 
-        <Button x:Name="UpdateBtn" Style="{StaticResource ChipBtn}" Content="새버전" Margin="0,0,4,0"
-                Foreground="#FFFFFFFF" Background="#FFEA580C" FontWeight="Bold" Visibility="Collapsed"
-                ToolTip="새 버전이 있습니다 — 클릭해서 실시간 업데이트"/>
+          <Button x:Name="RecentBtn" Style="{StaticResource ChipBtn}" Content="기록 0" Margin="0,0,4,0"
+                  Foreground="#FFFDE68A" Background="#FF374151"
+                  ToolTip="최근 5분간 가림·차단 내역 및 가린 문장 복사"/>
 
-        <Button x:Name="SettingsBtn" Style="{StaticResource ChipBtn}" Content="설정" Margin="0,0,4,0"
-                Foreground="#FFE5E7EB" Background="#FF374151"
-                ToolTip="꼭 막을 말 · 예외 단어 · 이미지 차단 · 업데이트 설정"/>
+          <Button x:Name="UpdateBtn" Style="{StaticResource ChipBtn}" Content="새버전" Margin="0,0,4,0"
+                  Foreground="#FFFFFFFF" Background="#FFEA580C" FontWeight="Bold" Visibility="Collapsed"
+                  ToolTip="새 버전이 있습니다 — 클릭해서 실시간 업데이트"/>
 
-        <Button x:Name="HelpBtn" Style="{StaticResource ChipBtn}" Content="?" Width="26" Padding="0" Margin="0,0,4,0"
-                Foreground="#FFD1D5DB" Background="#FF374151" FontWeight="Bold"
-                ToolTip="사용방법 도움말 보기"/>
+          <Button x:Name="SettingsBtn" Style="{StaticResource ChipBtn}" Content="설정" Margin="0,0,4,0"
+                  Foreground="#FFE5E7EB" Background="#FF374151"
+                  ToolTip="사용 환경 · 환경변수 · 보호 규칙 설정"/>
+
+          <Button x:Name="HelpBtn" Style="{StaticResource ChipBtn}" Content="?" Width="26" Padding="0" Margin="0,0,4,0"
+                  Foreground="#FFD1D5DB" Background="#FF374151" FontWeight="Bold"
+                  ToolTip="사용방법 도움말 보기"/>
+        </StackPanel>
+
+        <Button x:Name="CollapseBtn" Style="{StaticResource ChipBtn}" Content="◀" Width="24" Padding="0"
+                Foreground="#FF9CA3AF" Background="Transparent"
+                ToolTip="작게 접기 / 펼치기 (화면에서 사라지지 않음)"/>
       </StackPanel>
-
-      <!-- 작게 접기 / 펼치기 버튼 (사라지지 않고 미니 토글 바로 접힘) -->
-      <Button x:Name="CollapseBtn" Style="{StaticResource ChipBtn}" Content="◀" Width="24" Padding="0"
-              Foreground="#FF9CA3AF" Background="Transparent"
-              ToolTip="작게 접기 / 펼치기 (화면에서 사라지지 않음)"/>
-    </StackPanel>
-  </Border>
+    </Border>
+  </Grid>
 </Window>
 "@
 
 $reader = New-Object System.Xml.XmlNodeReader $xaml
 $window = [Windows.Markup.XamlReader]::Load($reader)
 
+# StatusBar 컨트롤
+$statusBarRoot = $window.FindName('StatusBarRoot')
+$sbToggleBtn   = $window.FindName('SbToggleBtn')
+$sbDot         = $window.FindName('SbDot')
+$sbStatusTxt   = $window.FindName('SbStatusTxt')
+$sbExtraPanel  = $window.FindName('SbExtraPanel')
+$sbActionBtn   = $window.FindName('SbActionBtn')
+$sbModeBtn     = $window.FindName('SbModeBtn')
+$sbRecentBtn   = $window.FindName('SbRecentBtn')
+$sbUpdateBtn   = $window.FindName('SbUpdateBtn')
+$sbEnvBtn      = $window.FindName('SbEnvBtn')
+$sbSettingsBtn = $window.FindName('SbSettingsBtn')
+$sbHelpBtn     = $window.FindName('SbHelpBtn')
+$sbCollapseBtn = $window.FindName('SbCollapseBtn')
+
+# Card 컨트롤
 $cardBorder  = $window.FindName('CardBorder')
 $dragHandle  = $window.FindName('DragHandle')
 $statusDot   = $window.FindName('StatusDot')
@@ -243,27 +344,113 @@ $script:latestUpdate = $null
 $script:collapsed = $false
 $script:allowHideToTray = $false
 $script:dockToApps = $true
-$script:dockCorner = 'BottomRight' # BottomRight | TopRight
+$script:dockCorner = 'BottomRight'   # BottomRight | BottomLeft | TopRight
+$script:widgetStyle = 'statusbar'    # statusbar | card | tray
+$script:dockApps = @('herdr','orca','paseo','claude','codex','terminal')
+$script:hideOnNativeIde = $true
+$script:installedNativeIdes = @()
 $script:lastTargetHwnd = [IntPtr]::Zero
-$script:dockProcesses = @('herdr-app','herdr','code','code - insiders','orca','paseo','antigravity','antigravity-ide','claude','codex','cursor','windowsterminal','wt','powershell','pwsh')
+$script:dockFileStamp = [DateTime]::MinValue
 
-$dockPrefFile = Join-Path $DataDir 'widget-dock.json'
-if (Test-Path $dockPrefFile) {
-  try {
-    $dp = Get-Content -Path $dockPrefFile -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($null -ne $dp.dockToApps) { $script:dockToApps = [bool]$dp.dockToApps }
-    if ($dp.dockCorner) { $script:dockCorner = [string]$dp.dockCorner }
-  } catch {}
+$script:appProcMap = @{
+  'herdr'    = @('herdr-app','herdr')
+  'orca'     = @('orca')
+  'paseo'    = @('paseo')
+  'claude'   = @('claude')
+  'codex'    = @('codex')
+  'terminal' = @('windowsterminal','wt','powershell','pwsh','cmd')
+}
+$script:ideProcMap = @{
+  'vscode'      = @('code','code - insiders')
+  'antigravity' = @('antigravity','antigravity-ide')
+  'cursor'      = @('cursor')
+  'windsurf'    = @('windsurf')
+}
+
+function Load-DockPref {
+  if (Test-Path $dockPrefFile) {
+    try {
+      $fi = Get-Item -Path $dockPrefFile -ErrorAction Stop
+      $script:dockFileStamp = $fi.LastWriteTimeUtc
+      $dp = Get-Content -Path $dockPrefFile -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ($null -ne $dp.dockToApps) { $script:dockToApps = [bool]$dp.dockToApps }
+      if ($dp.dockCorner) { $script:dockCorner = [string]$dp.dockCorner }
+      if ($dp.widgetStyle) { $script:widgetStyle = [string]$dp.widgetStyle }
+      if ($null -ne $dp.dockApps) { $script:dockApps = @($dp.dockApps | ForEach-Object { [string]$_ }) }
+      if ($null -ne $dp.hideOnNativeIde) { $script:hideOnNativeIde = [bool]$dp.hideOnNativeIde }
+      if ($null -ne $dp.installedNativeIdes) { $script:installedNativeIdes = @($dp.installedNativeIdes | ForEach-Object { [string]$_ }) }
+    } catch {}
+  }
 }
 
 function Save-DockPref {
   try {
-    @{ dockToApps = $script:dockToApps; dockCorner = $script:dockCorner } | ConvertTo-Json | Set-Content -Path $dockPrefFile -Encoding UTF8
+    @{
+      dockToApps          = $script:dockToApps
+      dockCorner          = $script:dockCorner
+      widgetStyle         = $script:widgetStyle
+      dockApps            = @($script:dockApps)
+      hideOnNativeIde     = $script:hideOnNativeIde
+      installedNativeIdes = @($script:installedNativeIdes)
+    } | ConvertTo-Json | Set-Content -Path $dockPrefFile -Encoding UTF8
+    $script:dockFileStamp = (Get-Item -Path $dockPrefFile).LastWriteTimeUtc
   } catch {}
 }
 
+function Apply-WidgetStyle {
+  if ($script:widgetStyle -eq 'card') {
+    $statusBarRoot.Visibility = 'Collapsed'
+    $cardBorder.Visibility    = 'Visible'
+  } else {
+    $statusBarRoot.Visibility = 'Visible'
+    $cardBorder.Visibility    = 'Collapsed'
+  }
+  $window.UpdateLayout()
+}
+
+function Sync-DockPrefIfChanged {
+  if (Test-Path $dockPrefFile) {
+    try {
+      $ts = (Get-Item -Path $dockPrefFile).LastWriteTimeUtc
+      if ($ts -ne $script:dockFileStamp) {
+        Load-DockPref
+        Apply-WidgetStyle
+        Sync-AppDock
+      }
+    } catch {}
+  }
+}
+
+function Test-ShouldDockProcess([string]$procName) {
+  if (-not $procName) { return $false }
+  # 1) 네이티브 상태바 확장이 설치된 IDE 창에서는 중복 숨김
+  if ($script:hideOnNativeIde) {
+    foreach ($ide in $script:installedNativeIdes) {
+      if ($script:ideProcMap.ContainsKey($ide) -and ($script:ideProcMap[$ide] -contains $procName)) {
+        return $false
+      }
+    }
+  }
+  # 2) 사용자가 선택한 도킹 대상 앱 확인
+  foreach ($app in $script:dockApps) {
+    if ($script:appProcMap.ContainsKey($app) -and ($script:appProcMap[$app] -contains $procName)) {
+      return $true
+    }
+  }
+  # 3) hideOnNativeIde가 꺼져 있으면 IDE 창에도 표시 허용
+  if (-not $script:hideOnNativeIde) {
+    foreach ($ide in $script:ideProcMap.Keys) {
+      if ($script:ideProcMap[$ide] -contains $procName) { return $true }
+    }
+  }
+  return $false
+}
+
 function Sync-AppDock {
-  if ($script:allowHideToTray) { return }
+  if ($script:allowHideToTray -or $script:widgetStyle -eq 'tray') {
+    if ($window.IsVisible) { $window.Hide() }
+    return
+  }
   if (-not $script:dockToApps) {
     if (-not $window.IsVisible) { $window.Show() }
     if ($window.WindowState -eq [System.Windows.WindowState]::Minimized) {
@@ -277,7 +464,6 @@ function Sync-AppDock {
   if ($fg -eq [IntPtr]::Zero) { return }
 
   $selfHandle = (New-Object System.Windows.Interop.WindowInteropHelper($window)).Handle
-  # 위젯 자체(또는 설정/기록 팝업)가 포커스일 때는 현재 도킹 상태 유지
   $fgPid = [uint32]0
   [PiiWin32]::GetWindowThreadProcessId($fg, [ref]$fgPid) | Out-Null
   if ($fg -eq $selfHandle -or $fgPid -eq $PID) {
@@ -289,8 +475,7 @@ function Sync-AppDock {
   } else {
     $procName = ''
     try { $procName = (Get-Process -Id $fgPid -ErrorAction Stop).ProcessName.ToLower() } catch {}
-    if (-not ($script:dockProcesses -contains $procName)) {
-      # 바탕화면이나 일반 앱(크롬·탐색기 등)일 때는 위젯을 숨김 (바탕화면에 둥둥 안 떠 있음)
+    if (-not (Test-ShouldDockProcess $procName)) {
       if ($window.IsVisible) { $window.Hide() }
       return
     }
@@ -303,7 +488,7 @@ function Sync-AppDock {
   }
 
   $rect = New-Object PiiWin32+RECT
-  if (-not [PiiWin32]::GetWindowRect($fg, [ref]$rect)) { return }
+  if (-not [PiiWin32]::GetVisibleWindowRect($fg, [ref]$rect)) { return }
   $wPx = $rect.Right - $rect.Left
   $hPx = $rect.Bottom - $rect.Top
   if ($wPx -lt 300 -or $hPx -lt 150) { return }
@@ -320,15 +505,33 @@ function Sync-AppDock {
   $rightDip  = $rect.Right / $scale
   $bottomDip = $rect.Bottom / $scale
 
-  $ww = if ($window.ActualWidth -gt 40) { $window.ActualWidth } else { 490 }
-  $wh = if ($window.ActualHeight -gt 20) { $window.ActualHeight } else { 52 }
+  $isSlim = ($script:widgetStyle -ne 'card')
+  $ww = if ($window.ActualWidth -gt 40) { $window.ActualWidth } elseif ($isSlim) { 350 } else { 490 }
+  $wh = if ($window.ActualHeight -gt 16) { $window.ActualHeight } elseif ($isSlim) { 24 } else { 52 }
 
-  if ($script:dockCorner -eq 'TopRight') {
-    $targetLeft = [Math]::Max($leftDip + 12, $rightDip - $ww - 150)
-    $targetTop  = $topDip + 36
+  if ($isSlim) {
+    # VS Code 하단 상태바처럼 창 실제 바닥선 바로 안쪽에 정밀 밀착
+    if ($script:dockCorner -eq 'TopRight') {
+      $targetLeft = [Math]::Max($leftDip + 8, $rightDip - $ww - 140)
+      $targetTop  = $topDip + 5
+    } elseif ($script:dockCorner -eq 'BottomLeft') {
+      $targetLeft = $leftDip + 8
+      $targetTop  = [Math]::Max($topDip + 30, $bottomDip - $wh - 1)
+    } else {
+      $targetLeft = [Math]::Max($leftDip + 8, $rightDip - $ww - 8)
+      $targetTop  = [Math]::Max($topDip + 30, $bottomDip - $wh - 1)
+    }
   } else {
-    $targetLeft = [Math]::Max($leftDip + 12, $rightDip - $ww - 18)
-    $targetTop  = [Math]::Max($topDip + 40, $bottomDip - $wh - 32)
+    if ($script:dockCorner -eq 'TopRight') {
+      $targetLeft = [Math]::Max($leftDip + 12, $rightDip - $ww - 150)
+      $targetTop  = $topDip + 36
+    } elseif ($script:dockCorner -eq 'BottomLeft') {
+      $targetLeft = $leftDip + 18
+      $targetTop  = [Math]::Max($topDip + 40, $bottomDip - $wh - 32)
+    } else {
+      $targetLeft = [Math]::Max($leftDip + 12, $rightDip - $ww - 18)
+      $targetTop  = [Math]::Max($topDip + 40, $bottomDip - $wh - 32)
+    }
   }
 
   if (-not $window.IsVisible) {
@@ -337,25 +540,29 @@ function Sync-AppDock {
   if ($window.WindowState -eq [System.Windows.WindowState]::Minimized) {
     $window.WindowState = [System.Windows.WindowState]::Normal
   }
-  if ([Math]::Abs($window.Left - $targetLeft) -gt 2 -or [Math]::Abs($window.Top - $targetTop) -gt 2) {
+  if ([Math]::Abs($window.Left - $targetLeft) -gt 1.5 -or [Math]::Abs($window.Top - $targetTop) -gt 1.5) {
     $window.Left = $targetLeft
     $window.Top  = $targetTop
   }
-  # Electron/Tauri 앱(Herdr·VS Code)이 포커스를 잡을 때 가리지 않도록 Topmost 유지
   if (-not $window.Topmost) { $window.Topmost = $true }
 }
 
 function Set-DefaultPosition {
   $wa = [System.Windows.SystemParameters]::WorkArea
-  $window.Left = [Math]::Max(10, $wa.Right - 460)
-  $window.Top  = [Math]::Max(10, $wa.Bottom - 66)
+  $w = if ($script:widgetStyle -eq 'card') { 460 } else { 360 }
+  $h = if ($script:widgetStyle -eq 'card') { 66 } else { 28 }
+  $window.Left = [Math]::Max(10, $wa.Right - $w)
+  $window.Top  = [Math]::Max(10, $wa.Bottom - $h)
 }
+
+Load-DockPref
+Apply-WidgetStyle
 
 if (Test-Path $posFile) {
   try {
     $pos = Get-Content -Path $posFile -Raw -Encoding UTF8 | ConvertFrom-Json
     $wa = [System.Windows.SystemParameters]::WorkArea
-    if ($pos.left -ge 0 -and $pos.left -lt ($wa.Right - 100) -and $pos.top -ge 0 -and $pos.top -lt ($wa.Bottom - 36)) {
+    if ($pos.left -ge 0 -and $pos.left -lt ($wa.Right - 100) -and $pos.top -ge 0 -and $pos.top -lt ($wa.Bottom - 24)) {
       $window.Left = [double]$pos.left
       $window.Top  = [double]$pos.top
     } else {
@@ -380,10 +587,15 @@ $cardBorder.Add_MouseLeftButtonDown({
     try { $window.DragMove(); Save-Position } catch {}
   }
 })
+$statusBarRoot.Add_MouseLeftButtonDown({
+  if ($_.OriginalSource -eq $statusBarRoot) {
+    try { $window.DragMove(); Save-Position } catch {}
+  }
+})
 
 # Win+D(바탕화면 보기)나 외부 최소화로 창이 없어지는 현상 자동 방어
 $window.Add_StateChanged({
-  if (-not $script:allowHideToTray -and $window.WindowState -eq [System.Windows.WindowState]::Minimized) {
+  if (-not $script:allowHideToTray -and $script:widgetStyle -ne 'tray' -and $window.WindowState -eq [System.Windows.WindowState]::Minimized) {
     $window.WindowState = [System.Windows.WindowState]::Normal
     $window.Topmost = $true
   }
@@ -397,8 +609,7 @@ function Render-State {
   $st = Read-GuardState
   $script:currentState = $st
 
-  # 최소화 방어 보강
-  if (-not $script:allowHideToTray) {
+  if (-not $script:allowHideToTray -and $script:widgetStyle -ne 'tray') {
     if ($window.WindowState -eq [System.Windows.WindowState]::Minimized) {
       $window.WindowState = [System.Windows.WindowState]::Normal
     }
@@ -408,6 +619,12 @@ function Render-State {
   }
 
   if ($st.enabled -and $st.running) {
+    # StatusBar
+    $statusBarRoot.BorderBrush = Convert-Brush '#FF10B981'
+    $sbDot.Fill                = Convert-Brush '#FF10B981'
+    $sbStatusTxt.Text          = 'PII ON'
+    $sbStatusTxt.Foreground    = Convert-Brush '#FF34D399'
+    # Card
     $cardBorder.BorderBrush      = Convert-Brush '#FF10B981'
     $statusDot.Fill              = Convert-Brush '#FF10B981'
     $toggleTrack.Background      = Convert-Brush '#FF059669'
@@ -416,6 +633,11 @@ function Render-State {
     $toggleLabel.Margin          = '9,0,0,0'
     $toggleKnob.HorizontalAlignment = 'Right'
   } elseif ($st.enabled -and -not $st.running) {
+    $statusBarRoot.BorderBrush = Convert-Brush '#FFF59E0B'
+    $sbDot.Fill                = Convert-Brush '#FFF59E0B'
+    $sbStatusTxt.Text          = 'PII 잠금'
+    $sbStatusTxt.Foreground    = Convert-Brush '#FFFBBF24'
+
     $cardBorder.BorderBrush      = Convert-Brush '#FFF59E0B'
     $statusDot.Fill              = Convert-Brush '#FFF59E0B'
     $toggleTrack.Background      = Convert-Brush '#FFD97706'
@@ -424,6 +646,11 @@ function Render-State {
     $toggleLabel.Margin          = '7,0,0,0'
     $toggleKnob.HorizontalAlignment = 'Right'
   } else {
+    $statusBarRoot.BorderBrush = Convert-Brush '#FFEF4444'
+    $sbDot.Fill                = Convert-Brush '#FFEF4444'
+    $sbStatusTxt.Text          = 'PII OFF'
+    $sbStatusTxt.Foreground    = Convert-Brush '#FFF87171'
+
     $cardBorder.BorderBrush      = Convert-Brush '#FF6B7280'
     $statusDot.Fill              = Convert-Brush '#FF9CA3AF'
     $toggleTrack.Background      = Convert-Brush '#FF4B5563'
@@ -434,18 +661,25 @@ function Render-State {
   }
 
   if ($st.action -eq 'mask') {
-    $actionBtn.Content    = '가림전송'
-    $actionBtn.Background = Convert-Brush '#FF1D4ED8'
-    $actionBtn.Foreground = Convert-Brush '#FFEFF6FF'
+    $sbActionBtn.Content    = '가림전송'
+    $sbActionBtn.Foreground = Convert-Brush '#FF93C5FD'
+    $actionBtn.Content      = '가림전송'
+    $actionBtn.Background   = Convert-Brush '#FF1D4ED8'
+    $actionBtn.Foreground   = Convert-Brush '#FFEFF6FF'
   } else {
-    $actionBtn.Content    = '전송차단'
-    $actionBtn.Background = Convert-Brush '#FF991B1B'
-    $actionBtn.Foreground = Convert-Brush '#FFFEF2F2'
+    $sbActionBtn.Content    = '전송차단'
+    $sbActionBtn.Foreground = Convert-Brush '#FFFCA5A5'
+    $actionBtn.Content      = '전송차단'
+    $actionBtn.Background   = Convert-Brush '#FF991B1B'
+    $actionBtn.Foreground   = Convert-Brush '#FFFEF2F2'
   }
 
   $modeLabels = @{ 'welfare' = '사회복지'; 'strict' = '엄격'; 'normal' = '일반' }
-  $modeBtn.Content = if ($modeLabels.ContainsKey($st.mode)) { $modeLabels[$st.mode] } else { $st.mode }
-  $recentBtn.Content = "기록 $($st.recentCount)"
+  $ml = if ($modeLabels.ContainsKey($st.mode)) { $modeLabels[$st.mode] } else { $st.mode }
+  $sbModeBtn.Content   = $ml
+  $modeBtn.Content     = $ml
+  $sbRecentBtn.Content = "기록 $($st.recentCount)"
+  $recentBtn.Content   = "기록 $($st.recentCount)"
 
   if ($script:trayIcon) {
     $statusText = if ($st.enabled) { if ($st.action -eq 'mask') { '켜짐 · 가림전송' } else { '켜짐 · 전송차단' } } else { '꺼짐(일시중지)' }
@@ -453,46 +687,63 @@ function Render-State {
   }
 }
 
-# 슬라이드 토글 스위치 클릭
-$toggleTrack.Add_MouseLeftButtonDown({
-  $_.Handled = $true
+function Invoke-ToggleProtection {
   if ($script:currentState.enabled -and $script:currentState.running) {
     Invoke-GuardCli @('off') | Out-Null
   } else {
     Invoke-GuardCli @('on') | Out-Null
   }
   Render-State
-})
+}
 
-$actionBtn.Add_Click({
+function Invoke-ToggleAction {
   $next = if ($script:currentState.action -eq 'mask') { 'block' } else { 'mask' }
   Invoke-GuardCli @('policy', 'action', $next) | Out-Null
   Render-State
-})
+}
 
-$modeBtn.Add_Click({
+function Invoke-CycleMode {
   $order = @('welfare', 'strict', 'normal')
   $idx = [Array]::IndexOf($order, $script:currentState.mode)
   $next = $order[($idx + 1) % $order.Count]
   Invoke-GuardCli @('policy', 'mode', $next) | Out-Null
   Render-State
-})
+}
 
-# 접기/펼치기 (사라지지 않고 [PII 필터 + ON/OFF 스위치] 미니 캡슐만 남김)
-$collapseBtn.Add_Click({
+function Invoke-ToggleCollapse {
   $script:collapsed = -not $script:collapsed
   if ($script:collapsed) {
-    $extraPanel.Visibility = 'Collapsed'
-    $collapseBtn.Content = '▶'
-    $collapseBtn.ToolTip = '펼치기'
+    $sbExtraPanel.Visibility = 'Collapsed'
+    $extraPanel.Visibility   = 'Collapsed'
+    $sbCollapseBtn.Content   = '▶'
+    $collapseBtn.Content     = '▶'
+    $sbCollapseBtn.ToolTip   = '펼치기'
+    $collapseBtn.ToolTip     = '펼치기'
   } else {
-    $extraPanel.Visibility = 'Visible'
-    $collapseBtn.Content = '◀'
-    $collapseBtn.ToolTip = '작게 접기 (화면에서 사라지지 않음)'
+    $sbExtraPanel.Visibility = 'Visible'
+    $extraPanel.Visibility   = 'Visible'
+    $sbCollapseBtn.Content   = '◀'
+    $collapseBtn.Content     = '◀'
+    $sbCollapseBtn.ToolTip   = '작게 접기'
+    $collapseBtn.ToolTip     = '작게 접기 (화면에서 사라지지 않음)'
   }
-})
+  $window.UpdateLayout()
+  Sync-AppDock
+}
 
-$recentBtn.Add_Click({
+$sbToggleBtn.Add_Click({ Invoke-ToggleProtection })
+$toggleTrack.Add_MouseLeftButtonDown({ $_.Handled = $true; Invoke-ToggleProtection })
+
+$sbActionBtn.Add_Click({ Invoke-ToggleAction })
+$actionBtn.Add_Click({ Invoke-ToggleAction })
+
+$sbModeBtn.Add_Click({ Invoke-CycleMode })
+$modeBtn.Add_Click({ Invoke-CycleMode })
+
+$sbCollapseBtn.Add_Click({ Invoke-ToggleCollapse })
+$collapseBtn.Add_Click({ Invoke-ToggleCollapse })
+
+function Show-RecentDialog {
   $st = Read-GuardState
   $items = @()
   if ($st.running -and $st.token) {
@@ -577,13 +828,16 @@ $recentBtn.Add_Click({
   $root.Children.Add($scroll) | Out-Null
   $dlg.Content = $root
   $dlg.ShowDialog() | Out-Null
-})
+}
+
+$sbRecentBtn.Add_Click({ Show-RecentDialog })
+$recentBtn.Add_Click({ Show-RecentDialog })
 
 function Show-HelpDialog {
   $dlg = New-Object System.Windows.Window
   $dlg.Title = 'PII Agent Guard — 사용방법 도움말'
   $dlg.Width = 560
-  $dlg.Height = 460
+  $dlg.Height = 470
   $dlg.WindowStartupLocation = 'CenterScreen'
   $dlg.Topmost = $true
   $dlg.Background = Convert-Brush '#FF111827'
@@ -592,7 +846,7 @@ function Show-HelpDialog {
   $root.Margin = '14'
 
   $title = New-Object System.Windows.Controls.TextBlock
-  $title.Text = 'PII Agent Guard 사용방법 (VS Code · Herdr · Orca · Paseo)'
+  $title.Text = 'PII Agent Guard 사용방법 (VS Code · Antigravity · Herdr · Orca)'
   $title.Foreground = Convert-Brush '#FF34D399'
   $title.FontFamily = 'Malgun Gothic'
   $title.FontSize = 14
@@ -602,28 +856,27 @@ function Show-HelpDialog {
   $root.Children.Add($title) | Out-Null
 
   $helpText = @"
-1. 슬라이드 토글 위젯 사용법
-  • [ON ●] / [● OFF] 스위치 : 클릭해서 즉시 보호 켜기 / 끄기 (에이전트 재시작 불필요)
-  • 가림전송 / 전송차단      : [이름1]로 가려 보낼지, 아예 막을지 전환
-  • 사회복지 / 엄격 / 일반   : 보호 강도 순환 전환
-  • 기록 N                   : 최근 5분간 가림·차단 내역 확인 및 가린 문장 복사
-  • ◀ / ▶                    : 작게 접기 / 펼치기 (최소화·Win+D에도 화면에서 안 사라짐)
-  • PII 필터 (드래그)        : 원하는 위치로 끌어다 놓기 (위치 자동 저장)
+1. 창 하단 상태바 사용법
+  • VS Code · Antigravity IDE · Cursor · Windsurf
+    → IDE 자체 하단 상태 표시줄 오른쪽에 네이티브 버튼(🛡️ PII ON)이 자동 표시됩니다.
+  • Herdr · Orca · Paseo · Claude Desktop · Codex 앱 · Windows 터미널
+    → 활성화된 앱 창 맨 아래 테두리에 얇은 상태바가 자동 밀착 도킹됩니다.
+    → [PII ON/OFF] 클릭으로 즉시 켜기/끄기, [가림전송/전송차단], [사회복지/엄격/일반] 전환,
+      [환경] 버튼으로 내 PC에 맞는 환경변수·IDE·도킹 앱을 언제든 변경할 수 있습니다.
+    → 트레이 방패 아이콘 우클릭으로 '슬림 상태바 ↔ 둥근 카드' 및 '오른쪽 아래/왼쪽 아래/오른쪽 위' 전환 가능.
 
-2. 앱 안에 붙여서 쓰는 방법 (바탕화면 위젯 대신)
-  • VS Code : 하단 상태 표시줄 오른쪽에 네이티브 버튼(🛡️ PII ON)이 자동 표시됩니다.
-              클릭하면 ON/OFF·가림전송·모드·기록 메뉴가 바로 열립니다.
-  • Herdr / Orca : 앱 안에 작은 터미널 패널 하나를 열어 'pii-guard bar'를 실행하면
-                   앱 레이아웃 내부에 고정된 토글 바로 쓸 수 있습니다.
-                   ([Space] ON/OFF, [A] 가림전송/차단, [M] 모드, [R] 기록, [H] 도움말)
+2. 내 환경에 맞춘 세팅 (환경변수 선택 포함)
+  • [환경] 버튼 또는 터미널 'pii-guard setup'에서 본인이 쓰는 도구만 선택할 수 있습니다.
+  • Claude Code만 쓰는 경우 '전역 프록시·CA 환경변수'를 꺼도 ~/.claude/settings.json으로 보호됩니다.
+  • Herdr · Orca · Codex 데스크톱 앱 · 일반 터미널에서는 PATH와 전역 프록시·CA 환경변수를 켜 두는 것을 권장합니다.
 
-3. 터미널 명령어
-  • pii-guard off / on                 : 보호 끄기 / 켜기
-  • pii-guard bar                      : Herdr·Orca·터미널 내장형 토글 바 실행
-  • pii-guard widget                   : 바탕화면 플로팅 위젯 다시 열기
-  • pii-guard recent                   : 최근 5분 가림·차단 문장 확인
-  • pii-guard help                     : 전체 도움말 보기
-  • pii-guard uninstall --remove-user-env : 완전 제거
+3. 터미널 주요 명령어
+  • pii-guard off / on                  : 보호 끄기 / 켜기 (에이전트 재시작 불필요)
+  • pii-guard setup                     : 환경 맞춤 설정 창 열기
+  • pii-guard detect                    : 현재 PC 설치 환경 자동 감지
+  • pii-guard bar                       : Herdr·Orca·터미널 내장형 토글 바
+  • pii-guard recent                    : 최근 5분 가림·차단 문장 확인
+  • pii-guard uninstall --remove-user-env : 기존 훅을 보존하며 완전 제거
 "@
 
   $tb = New-Object System.Windows.Controls.TextBox
@@ -650,10 +903,14 @@ function Check-UpdateAsync {
       $info = $raw | ConvertFrom-Json
       $script:latestUpdate = $info
       if ($info.hasUpdate) {
-        $updateBtn.Content = "v$($info.latestVersion) ↑"
-        $updateBtn.Visibility = 'Visible'
+        $label = "v$($info.latestVersion) ↑"
+        $sbUpdateBtn.Content    = $label
+        $sbUpdateBtn.Visibility = 'Visible'
+        $updateBtn.Content      = $label
+        $updateBtn.Visibility   = 'Visible'
       } else {
-        $updateBtn.Visibility = 'Collapsed'
+        $sbUpdateBtn.Visibility = 'Collapsed'
+        $updateBtn.Visibility   = 'Collapsed'
       }
       return $info
     }
@@ -682,31 +939,269 @@ function Run-UpdateFlow {
   [System.Windows.MessageBox]::Show($out, 'PII Agent Guard 업데이트 결과') | Out-Null
 }
 
+function New-DarkCheckBox([string]$label, [bool]$checked) {
+  $cb = New-Object System.Windows.Controls.CheckBox
+  $cb.Content = $label
+  $cb.IsChecked = $checked
+  $cb.Foreground = Convert-Brush '#FFF3F4F6'
+  $cb.FontFamily = 'Malgun Gothic'
+  $cb.FontSize = 11.5
+  $cb.Margin = '0,0,12,5'
+  return $cb
+}
+
 function Show-SettingsDialog {
+  param([string]$InitialTab = 'env')
+
   $dlg = New-Object System.Windows.Window
   $dlg.Title = 'PII Agent Guard — 설정'
-  $dlg.Width = 480
-  $dlg.Height = 470
+  $dlg.Width = 540
+  $dlg.Height = 610
   $dlg.WindowStartupLocation = 'CenterScreen'
   $dlg.Topmost = $true
   $dlg.Background = Convert-Brush '#FF111827'
 
-  $sp = New-Object System.Windows.Controls.StackPanel
-  $sp.Margin = '14'
-
   $polRaw = Invoke-GuardCli @('policy', 'show')
   $pol = if ($polRaw) { $polRaw | ConvertFrom-Json } else { $null }
+  $prof = if ($pol -and $pol.installProfile) { $pol.installProfile } else { $null }
+
+  $rootDock = New-Object System.Windows.Controls.DockPanel
+  $rootDock.Margin = '12'
 
   $hdr = New-Object System.Windows.Controls.TextBlock
-  $hdr.Text = "PII Agent Guard 설정 (v$(if ($pol.version) { $pol.version } else { '0.2.0' }))"
+  $hdr.Text = "PII Agent Guard 설정 (v$(if ($pol.version) { $pol.version } else { '0.2.2' }))"
   $hdr.Foreground = Convert-Brush '#FF34D399'
   $hdr.FontFamily = 'Malgun Gothic'
   $hdr.FontSize = 14
   $hdr.FontWeight = 'Bold'
-  $hdr.Margin = '0,0,0,10'
-  $sp.Children.Add($hdr) | Out-Null
+  $hdr.Margin = '0,0,0,8'
+  [System.Windows.Controls.DockPanel]::SetDock($hdr, 'Top')
+  $rootDock.Children.Add($hdr) | Out-Null
 
-  # 이미지 첨부 차단 체크박스
+  $tabs = New-Object System.Windows.Controls.TabControl
+  $tabs.Background = Convert-Brush '#FF1F2937'
+  $tabs.BorderBrush = Convert-Brush '#FF374151'
+
+  # ==================== 탭 1: 사용 환경 · 환경변수 · 상태바 ====================
+  $envTab = New-Object System.Windows.Controls.TabItem
+  $envTab.Header = '사용 환경 · 환경변수'
+  $envScroll = New-Object System.Windows.Controls.ScrollViewer
+  $envScroll.VerticalScrollBarVisibility = 'Auto'
+  $envPanel = New-Object System.Windows.Controls.StackPanel
+  $envPanel.Margin = '12'
+  $envPanel.Background = Convert-Brush '#FF111827'
+
+  $topRow = New-Object System.Windows.Controls.DockPanel
+  $topRow.Margin = '0,0,0,10'
+  $detectBtn = New-Object System.Windows.Controls.Button
+  $detectBtn.Content = '현재 PC 자동 감지'
+  $detectBtn.Padding = '10,4,10,4'
+  $detectBtn.Background = Convert-Brush '#FF059669'
+  $detectBtn.Foreground = Convert-Brush '#FFFFFFFF'
+  $detectBtn.FontFamily = 'Malgun Gothic'
+  $detectBtn.FontSize = 11
+  $detectBtn.BorderThickness = '0'
+  [System.Windows.Controls.DockPanel]::SetDock($detectBtn, 'Right')
+  $envDesc = New-Object System.Windows.Controls.TextBlock
+  $envDesc.Text = '자주 사용하는 에이전트·편집기·환경변수만 골라 맞춤 적용합니다.'
+  $envDesc.Foreground = Convert-Brush '#FF9CA3AF'
+  $envDesc.FontFamily = 'Malgun Gothic'
+  $envDesc.FontSize = 11
+  $envDesc.VerticalAlignment = 'Center'
+  $envDesc.TextWrapping = 'Wrap'
+  $topRow.Children.Add($detectBtn) | Out-Null
+  $topRow.Children.Add($envDesc) | Out-Null
+  $envPanel.Children.Add($topRow) | Out-Null
+
+  $curAgents   = if ($prof -and $null -ne $prof.agents) { @($prof.agents) } else { @('claude','codex','antigravity') }
+  $curIdes     = if ($prof -and $null -ne $prof.ides) { @($prof.ides) } else { @('vscode','antigravity','cursor','windsurf') }
+  $curDockApps = if ($prof -and $null -ne $prof.dockApps) { @($prof.dockApps) } else { @('herdr','orca','paseo','claude','codex','terminal') }
+
+  function Add-SecTitle($parent, [string]$text) {
+    $t = New-Object System.Windows.Controls.TextBlock
+    $t.Text = $text
+    $t.Foreground = Convert-Brush '#FF93C5FD'
+    $t.FontFamily = 'Malgun Gothic'
+    $t.FontWeight = 'Bold'
+    $t.FontSize = 12
+    $t.Margin = '0,6,0,5'
+    $parent.Children.Add($t) | Out-Null
+  }
+
+  # 1) AI 에이전트
+  Add-SecTitle $envPanel '1. 보호할 AI 에이전트'
+  $agWrap = New-Object System.Windows.Controls.WrapPanel
+  $chkAgClaude = New-DarkCheckBox 'Claude Code / Desktop(Code)' ($curAgents -contains 'claude')
+  $chkAgCodex  = New-DarkCheckBox 'Codex CLI / 데스크톱 앱' ($curAgents -contains 'codex')
+  $chkAgAgy    = New-DarkCheckBox 'Antigravity CLI / IDE' ($curAgents -contains 'antigravity')
+  $agWrap.Children.Add($chkAgClaude) | Out-Null
+  $agWrap.Children.Add($chkAgCodex) | Out-Null
+  $agWrap.Children.Add($chkAgAgy) | Out-Null
+  $envPanel.Children.Add($agWrap) | Out-Null
+
+  # 2) 네이티브 하단 상태바 IDE
+  Add-SecTitle $envPanel '2. 네이티브 하단 상태바 확장 설치 (VS Code 계열 IDE)'
+  $ideWrap = New-Object System.Windows.Controls.WrapPanel
+  $chkIdeVscode   = New-DarkCheckBox 'VS Code' ($curIdes -contains 'vscode')
+  $chkIdeAgy      = New-DarkCheckBox 'Antigravity IDE' ($curIdes -contains 'antigravity')
+  $chkIdeCursor   = New-DarkCheckBox 'Cursor' ($curIdes -contains 'cursor')
+  $chkIdeWindsurf = New-DarkCheckBox 'Windsurf' ($curIdes -contains 'windsurf')
+  $ideWrap.Children.Add($chkIdeVscode) | Out-Null
+  $ideWrap.Children.Add($chkIdeAgy) | Out-Null
+  $ideWrap.Children.Add($chkIdeCursor) | Out-Null
+  $ideWrap.Children.Add($chkIdeWindsurf) | Out-Null
+  $envPanel.Children.Add($ideWrap) | Out-Null
+
+  # 3) 창 하단 밀착 도킹 대상 앱
+  Add-SecTitle $envPanel '3. 창 하단 상태바 도킹 대상 앱 (확장 API 없는 앱)'
+  $dkWrap = New-Object System.Windows.Controls.WrapPanel
+  $chkDkHerdr    = New-DarkCheckBox 'Herdr' ($curDockApps -contains 'herdr')
+  $chkDkOrca     = New-DarkCheckBox 'Orca' ($curDockApps -contains 'orca')
+  $chkDkPaseo    = New-DarkCheckBox 'Paseo' ($curDockApps -contains 'paseo')
+  $chkDkClaude   = New-DarkCheckBox 'Claude Desktop' ($curDockApps -contains 'claude')
+  $chkDkCodex    = New-DarkCheckBox 'Codex 앱' ($curDockApps -contains 'codex')
+  $chkDkTerminal = New-DarkCheckBox 'Windows 터미널 / PowerShell' ($curDockApps -contains 'terminal')
+  $dkWrap.Children.Add($chkDkHerdr) | Out-Null
+  $dkWrap.Children.Add($chkDkOrca) | Out-Null
+  $dkWrap.Children.Add($chkDkPaseo) | Out-Null
+  $dkWrap.Children.Add($chkDkClaude) | Out-Null
+  $dkWrap.Children.Add($chkDkCodex) | Out-Null
+  $dkWrap.Children.Add($chkDkTerminal) | Out-Null
+  $envPanel.Children.Add($dkWrap) | Out-Null
+
+  # 4) 환경변수 및 시스템 연동
+  Add-SecTitle $envPanel '4. 환경변수 · 시작 옵션'
+  $chkAddPath    = New-DarkCheckBox '사용자 PATH에 pii-guard · 래퍼(Shim) 등록' ($(if ($prof -and $null -ne $prof.addPath) { [bool]$prof.addPath } else { $true }))
+  $chkProxyEnv   = New-DarkCheckBox '전역 프록시·CA 환경변수 등록 (Herdr·Orca·Codex·터미널용)' ($(if ($prof -and $null -ne $prof.setProxyEnv) { [bool]$prof.setProxyEnv } else { $true }))
+  $chkShellProf  = New-DarkCheckBox 'PowerShell 터미널 시작 배너 및 자동 확인' ($(if ($prof -and $null -ne $prof.shellProfile) { [bool]$prof.shellProfile } else { $true }))
+  $chkAutoStart  = New-DarkCheckBox 'Windows 로그인 시 자동 시작' ($(if ($prof -and $null -ne $prof.autostart) { [bool]$prof.autostart } else { $false }))
+  $chkHideIde    = New-DarkCheckBox '네이티브 상태바가 설치된 IDE 창에서는 도킹 바 자동 숨김' ($(if ($prof -and $null -ne $prof.hideOnNativeIde) { [bool]$prof.hideOnNativeIde } else { $true }))
+  $envPanel.Children.Add($chkAddPath) | Out-Null
+  $envPanel.Children.Add($chkProxyEnv) | Out-Null
+  $envPanel.Children.Add($chkShellProf) | Out-Null
+  $envPanel.Children.Add($chkAutoStart) | Out-Null
+  $envPanel.Children.Add($chkHideIde) | Out-Null
+
+  # 5) 위젯 표시 스타일 및 도킹 위치
+  Add-SecTitle $envPanel '5. 하단 바 스타일 및 도킹 위치'
+  $styleRow = New-Object System.Windows.Controls.StackPanel
+  $styleRow.Orientation = 'Horizontal'
+  $styleRow.Margin = '0,0,0,10'
+
+  $styleCombo = New-Object System.Windows.Controls.ComboBox
+  $styleCombo.Width = 235
+  $styleCombo.Height = 26
+  $styleCombo.Margin = '0,0,10,0'
+  $styleCombo.Items.Add('창 하단 슬림 바 (VS Code 스타일)') | Out-Null
+  $styleCombo.Items.Add('둥근 플로팅 카드 위젯') | Out-Null
+  $styleCombo.Items.Add('트레이 아이콘만 (바 숨김)') | Out-Null
+  $curStyle = if ($prof -and $prof.widgetStyle) { [string]$prof.widgetStyle } else { $script:widgetStyle }
+  $styleCombo.SelectedIndex = if ($curStyle -eq 'card') { 1 } elseif ($curStyle -eq 'tray') { 2 } else { 0 }
+
+  $cornerCombo = New-Object System.Windows.Controls.ComboBox
+  $cornerCombo.Width = 175
+  $cornerCombo.Height = 26
+  $cornerCombo.Items.Add('창 오른쪽 아래 (권장)') | Out-Null
+  $cornerCombo.Items.Add('창 왼쪽 아래') | Out-Null
+  $cornerCombo.Items.Add('창 오른쪽 위') | Out-Null
+  $curCorner = if ($prof -and $prof.dockCorner) { [string]$prof.dockCorner } else { $script:dockCorner }
+  $cornerCombo.SelectedIndex = if ($curCorner -eq 'BottomLeft') { 1 } elseif ($curCorner -eq 'TopRight') { 2 } else { 0 }
+
+  $styleRow.Children.Add($styleCombo) | Out-Null
+  $styleRow.Children.Add($cornerCombo) | Out-Null
+  $envPanel.Children.Add($styleRow) | Out-Null
+
+  $detectBtn.Add_Click({
+    try {
+      $dRaw = Invoke-GuardCli @('detect', '--json')
+      if ($dRaw) {
+        $det = $dRaw | ConvertFrom-Json
+        $chkAgClaude.IsChecked    = (@($det.agents) -contains 'claude')
+        $chkAgCodex.IsChecked     = (@($det.agents) -contains 'codex')
+        $chkAgAgy.IsChecked       = (@($det.agents) -contains 'antigravity')
+        $chkIdeVscode.IsChecked   = (@($det.ides) -contains 'vscode')
+        $chkIdeAgy.IsChecked      = (@($det.ides) -contains 'antigravity')
+        $chkIdeCursor.IsChecked   = (@($det.ides) -contains 'cursor')
+        $chkIdeWindsurf.IsChecked = (@($det.ides) -contains 'windsurf')
+        $chkDkHerdr.IsChecked     = (@($det.dockApps) -contains 'herdr')
+        $chkDkOrca.IsChecked      = (@($det.dockApps) -contains 'orca')
+        $chkDkPaseo.IsChecked     = (@($det.dockApps) -contains 'paseo')
+        $chkDkClaude.IsChecked    = (@($det.dockApps) -contains 'claude')
+        $chkDkCodex.IsChecked     = (@($det.dockApps) -contains 'codex')
+        $chkDkTerminal.IsChecked  = (@($det.dockApps) -contains 'terminal')
+        # Herdr·Orca·Paseo·Codex를 쓰지 않고 Claude/Antigravity만 쓰면 전역 프록시 환경변수는 선택 사항으로 제안
+        $needsGlobalProxy = ($chkAgCodex.IsChecked -or $chkDkHerdr.IsChecked -or $chkDkOrca.IsChecked -or $chkDkPaseo.IsChecked)
+        $chkProxyEnv.IsChecked = [bool]$needsGlobalProxy
+      }
+    } catch {}
+  })
+
+  $applyEnvBtn = New-Object System.Windows.Controls.Button
+  $applyEnvBtn.Content = '선택한 환경으로 지금 적용 (환경변수 · IDE 확장 · 도킹 바)'
+  $applyEnvBtn.Height = 34
+  $applyEnvBtn.Margin = '0,6,0,0'
+  $applyEnvBtn.Background = Convert-Brush '#FF2563EB'
+  $applyEnvBtn.Foreground = Convert-Brush '#FFFFFFFF'
+  $applyEnvBtn.FontFamily = 'Malgun Gothic'
+  $applyEnvBtn.FontWeight = 'Bold'
+  $applyEnvBtn.BorderThickness = '0'
+  $applyEnvBtn.Add_Click({
+    $selAgents = @()
+    if ($chkAgClaude.IsChecked) { $selAgents += 'claude' }
+    if ($chkAgCodex.IsChecked)  { $selAgents += 'codex' }
+    if ($chkAgAgy.IsChecked)    { $selAgents += 'antigravity' }
+
+    $selIdes = @()
+    if ($chkIdeVscode.IsChecked)   { $selIdes += 'vscode' }
+    if ($chkIdeAgy.IsChecked)      { $selIdes += 'antigravity' }
+    if ($chkIdeCursor.IsChecked)   { $selIdes += 'cursor' }
+    if ($chkIdeWindsurf.IsChecked) { $selIdes += 'windsurf' }
+
+    $selDocks = @()
+    if ($chkDkHerdr.IsChecked)    { $selDocks += 'herdr' }
+    if ($chkDkOrca.IsChecked)     { $selDocks += 'orca' }
+    if ($chkDkPaseo.IsChecked)    { $selDocks += 'paseo' }
+    if ($chkDkClaude.IsChecked)   { $selDocks += 'claude' }
+    if ($chkDkCodex.IsChecked)    { $selDocks += 'codex' }
+    if ($chkDkTerminal.IsChecked) { $selDocks += 'terminal' }
+
+    $wStyle = if ($styleCombo.SelectedIndex -eq 1) { 'card' } elseif ($styleCombo.SelectedIndex -eq 2) { 'tray' } else { 'statusbar' }
+    $dCorner = if ($cornerCombo.SelectedIndex -eq 1) { 'BottomLeft' } elseif ($cornerCombo.SelectedIndex -eq 2) { 'TopRight' } else { 'BottomRight' }
+
+    $cliArgs = @(
+      'init',
+      '--set-user-env',
+      '--agents', $(if ($selAgents.Count) { $selAgents -join ',' } else { 'none' }),
+      '--ides', $(if ($selIdes.Count) { $selIdes -join ',' } else { 'none' }),
+      '--dock-apps', $(if ($selDocks.Count) { $selDocks -join ',' } else { 'none' }),
+      '--widget-style', $wStyle,
+      '--dock-corner', $dCorner,
+      $(if ($chkAddPath.IsChecked)   { '--add-path' } else { '--no-path' }),
+      $(if ($chkProxyEnv.IsChecked)  { '--proxy-env' } else { '--no-proxy-env' }),
+      $(if ($chkShellProf.IsChecked) { '--shell-profile' } else { '--no-shell-profile' }),
+      $(if ($chkAutoStart.IsChecked) { '--autostart' } else { '--no-autostart' }),
+      $(if ($chkHideIde.IsChecked)   { '--hide-on-native-ide' } else { '--show-on-native-ide' })
+    )
+    $out = Invoke-GuardCli $cliArgs
+    Load-DockPref
+    $script:allowHideToTray = ($script:widgetStyle -eq 'tray')
+    Apply-WidgetStyle
+    Sync-AppDock
+    [System.Windows.MessageBox]::Show("선택한 환경 설정을 적용했습니다.`n`n$out", 'PII Agent Guard 환경 적용 완료') | Out-Null
+  })
+  $envPanel.Children.Add($applyEnvBtn) | Out-Null
+
+  $envScroll.Content = $envPanel
+  $envTab.Content = $envScroll
+  $tabs.Items.Add($envTab) | Out-Null
+
+  # ==================== 탭 2: 보호 규칙 · 업데이트 ====================
+  $ruleTab = New-Object System.Windows.Controls.TabItem
+  $ruleTab.Header = '보호 규칙 · 업데이트'
+  $sp = New-Object System.Windows.Controls.StackPanel
+  $sp.Margin = '12'
+  $sp.Background = Convert-Brush '#FF111827'
+
   $imgChk = New-Object System.Windows.Controls.CheckBox
   $imgChk.Content = '이미지 첨부 차단 (스크린샷 등 글자 가림 불가 항목)'
   $imgChk.IsChecked = if ($pol) { [bool]$pol.blockImages } else { $true }
@@ -719,7 +1214,6 @@ function Show-SettingsDialog {
   })
   $sp.Children.Add($imgChk) | Out-Null
 
-  # 꼭 막을 말
   $lbl1 = New-Object System.Windows.Controls.TextBlock
   $lbl1.Text = '꼭 막을 말 (기관명·별칭 등 2글자 이상, 암호화 저장)'
   $lbl1.Foreground = Convert-Brush '#FFD1D5DB'
@@ -783,7 +1277,6 @@ function Show-SettingsDialog {
     }
   })
 
-  # 검사하지 않을 말 (예외)
   $lbl2 = New-Object System.Windows.Controls.TextBlock
   $lbl2.Text = '검사하지 않을 말 (기관 대표번호 등 — 원문 없이 지문만 저장)'
   $lbl2.Foreground = Convert-Brush '#FFD1D5DB'
@@ -841,7 +1334,6 @@ function Show-SettingsDialog {
     }
   })
 
-  # 업데이트 버튼
   $updBtn = New-Object System.Windows.Controls.Button
   $updBtn.Content = 'GitHub 최신 버전 확인 및 실시간 업데이트'
   $updBtn.Height = 32
@@ -853,12 +1345,21 @@ function Show-SettingsDialog {
   $updBtn.Add_Click({ Run-UpdateFlow })
   $sp.Children.Add($updBtn) | Out-Null
 
-  $dlg.Content = $sp
+  $ruleTab.Content = $sp
+  $tabs.Items.Add($ruleTab) | Out-Null
+
+  $tabs.SelectedIndex = if ($InitialTab -eq 'rules') { 1 } else { 0 }
+  $rootDock.Children.Add($tabs) | Out-Null
+  $dlg.Content = $rootDock
   $dlg.ShowDialog() | Out-Null
 }
 
+$sbUpdateBtn.Add_Click({ Run-UpdateFlow })
 $updateBtn.Add_Click({ Run-UpdateFlow })
-$settingsBtn.Add_Click({ Show-SettingsDialog })
+$sbEnvBtn.Add_Click({ Show-SettingsDialog -InitialTab 'env' })
+$sbSettingsBtn.Add_Click({ Show-SettingsDialog -InitialTab 'rules' })
+$settingsBtn.Add_Click({ Show-SettingsDialog -InitialTab 'env' })
+$sbHelpBtn.Add_Click({ Show-HelpDialog })
 $helpBtn.Add_Click({ Show-HelpDialog })
 
 # 시스템 트레이 아이콘
@@ -867,15 +1368,18 @@ $script:trayIcon.Icon = [System.Drawing.SystemIcons]::Shield
 $script:trayIcon.Visible = $true
 
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
-$mShow   = $menu.Items.Add('위젯 보이기 / 트레이로 숨기기')
+$mShow   = $menu.Items.Add('상태바 보이기 / 트레이로 숨기기')
+$mStyle  = $menu.Items.Add('스타일 전환: 창 하단 슬림 바 ↔ 둥근 카드')
 $mDock   = $menu.Items.Add('표시 방식 전환: 앱 창 안 도킹 ↔ 항상 화면 고정')
-$mCorner = $menu.Items.Add('도킹 위치 전환: 앱 오른쪽 아래 ↔ 앱 오른쪽 위')
+$mCorner = $menu.Items.Add('도킹 위치 전환: 오른쪽 아래 → 왼쪽 아래 → 오른쪽 위')
+$menu.Items.Add('-') | Out-Null
 $mToggle = $menu.Items.Add('보호 켜기 / 끄기')
 $mAction = $menu.Items.Add('가림전송 / 전송차단 전환')
+$mEnv    = $menu.Items.Add('사용 환경 · 환경변수 설정...')
+$mRules  = $menu.Items.Add('보호 규칙 · 예외 단어 설정...')
 $mHelp   = $menu.Items.Add('사용방법 도움말')
-$mSet    = $menu.Items.Add('설정 (꼭 막을 말 · 예외 · 업데이트)')
 $mUpd    = $menu.Items.Add('지금 업데이트 확인')
-$mReset  = $menu.Items.Add('위젯 위치 초기화 (오른쪽 아래)')
+$mReset  = $menu.Items.Add('위젯 위치 초기화')
 $menu.Items.Add('-') | Out-Null
 $mExit   = $menu.Items.Add('위젯 종료 (백그라운드 보호 유지)')
 
@@ -885,50 +1389,54 @@ $mShow.Add_Click({
     $window.Hide()
   } else {
     $script:allowHideToTray = $false
+    if ($script:widgetStyle -eq 'tray') { $script:widgetStyle = 'statusbar'; Apply-WidgetStyle; Save-DockPref }
     $window.Show()
     $window.WindowState = [System.Windows.WindowState]::Normal
     $window.Topmost = $true
     $window.Activate() | Out-Null
   }
 })
+$mStyle.Add_Click({
+  $script:widgetStyle = if ($script:widgetStyle -eq 'card') { 'statusbar' } else { 'card' }
+  $script:allowHideToTray = $false
+  Apply-WidgetStyle
+  Save-DockPref
+  Sync-AppDock
+})
 $mDock.Add_Click({
   $script:dockToApps = -not $script:dockToApps
   Save-DockPref
   if (-not $script:dockToApps) {
     $script:allowHideToTray = $false
+    if ($script:widgetStyle -eq 'tray') { $script:widgetStyle = 'statusbar'; Apply-WidgetStyle }
     Set-DefaultPosition
     $window.Show()
   }
   Sync-AppDock
 })
 $mCorner.Add_Click({
-  $script:dockCorner = if ($script:dockCorner -eq 'BottomRight') { 'TopRight' } else { 'BottomRight' }
+  $order = @('BottomRight', 'BottomLeft', 'TopRight')
+  $idx = [Array]::IndexOf($order, $script:dockCorner)
+  $script:dockCorner = $order[($idx + 1) % $order.Count]
   Save-DockPref
   Sync-AppDock
 })
-$mToggle.Add_Click({
-  if ($script:currentState.enabled) { Invoke-GuardCli @('off') | Out-Null } else { Invoke-GuardCli @('on') | Out-Null }
-  Render-State
-})
-$mAction.Add_Click({
-  $next = if ($script:currentState.action -eq 'mask') { 'block' } else { 'mask' }
-  Invoke-GuardCli @('policy', 'action', $next) | Out-Null
-  Render-State
-})
+$mToggle.Add_Click({ Invoke-ToggleProtection })
+$mAction.Add_Click({ Invoke-ToggleAction })
+$mEnv.Add_Click({ Show-SettingsDialog -InitialTab 'env' })
+$mRules.Add_Click({ Show-SettingsDialog -InitialTab 'rules' })
 $mHelp.Add_Click({ Show-HelpDialog })
-$mSet.Add_Click({ Show-SettingsDialog })
 $mUpd.Add_Click({ Run-UpdateFlow })
 $mReset.Add_Click({
   $script:allowHideToTray = $false
+  if ($script:widgetStyle -eq 'tray') { $script:widgetStyle = 'statusbar'; Apply-WidgetStyle; Save-DockPref }
   Set-DefaultPosition
   Save-Position
   $window.Show()
   $window.WindowState = [System.Windows.WindowState]::Normal
   $window.Topmost = $true
 })
-$script:isExiting = $false
 $mExit.Add_Click({
-  $script:isExiting = $true
   $script:trayIcon.Visible = $false
   $script:trayIcon.Dispose()
   $window.Close()
@@ -941,6 +1449,7 @@ $script:trayIcon.Add_MouseClick({
       $window.Hide()
     } else {
       $script:allowHideToTray = $false
+      if ($script:widgetStyle -eq 'tray') { $script:widgetStyle = 'statusbar'; Apply-WidgetStyle; Save-DockPref }
       $window.Show()
       $window.WindowState = [System.Windows.WindowState]::Normal
       $window.Topmost = $true
@@ -951,12 +1460,15 @@ $script:trayIcon.Add_MouseClick({
 
 $timer = New-Object System.Windows.Threading.DispatcherTimer
 $timer.Interval = [TimeSpan]::FromSeconds(2)
-$timer.Add_Tick({ Render-State })
+$timer.Add_Tick({
+  Render-State
+  Sync-DockPrefIfChanged
+})
 $timer.Start()
 
-# Herdr / VS Code / Orca / 터미널 창 이동·전환을 부드럽게 따라가는 도킹 타이머 (150ms)
+# Herdr / Orca / Paseo / Claude / Codex / 터미널 창 이동·전환을 부드럽게 따라가는 도킹 타이머 (120ms)
 $dockTimer = New-Object System.Windows.Threading.DispatcherTimer
-$dockTimer.Interval = [TimeSpan]::FromMilliseconds(150)
+$dockTimer.Interval = [TimeSpan]::FromMilliseconds(120)
 $dockTimer.Add_Tick({ Sync-AppDock })
 $dockTimer.Start()
 
@@ -970,7 +1482,12 @@ $updateTimer.Add_Tick({
 $updateTimer.Start()
 
 Render-State
-$window.Add_Loaded({ Sync-AppDock })
+$window.Add_Loaded({
+  Sync-AppDock
+  if ($OpenSetup) {
+    $window.Dispatcher.BeginInvoke([Action]{ Show-SettingsDialog -InitialTab 'env' }) | Out-Null
+  }
+})
 $window.Add_Closed({
   $timer.Stop()
   $dockTimer.Stop()
@@ -983,7 +1500,12 @@ $window.Add_Closed({
   [System.Windows.Threading.Dispatcher]::CurrentDispatcher.InvokeShutdown()
 })
 
-# ShowDialog()는 Hide() 호출 시 즉시 종료되므로, 비모달 Show() + Dispatcher 루프 사용
-$window.Show()
-Sync-AppDock
+if ($script:widgetStyle -eq 'tray' -and -not $OpenSetup) {
+  $script:allowHideToTray = $true
+  $window.Show()
+  $window.Hide()
+} else {
+  $window.Show()
+  Sync-AppDock
+}
 [System.Windows.Threading.Dispatcher]::Run()

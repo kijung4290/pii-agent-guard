@@ -287,6 +287,17 @@ export async function startProxyServer(options = {}) {
   const controlToken = options.controlToken || crypto.randomBytes(16).toString('hex');
   const recentBlocked = []; // 메모리 전용 (디스크 저장 없음, 5분 후 자동 만료)
   const onEvent = options.onEvent || (() => {});
+  const activeSockets = new Set();
+  const innerServers = new Set();
+
+  function trackSocket(sock) {
+    if (!sock) return sock;
+    activeSockets.add(sock);
+    const untrack = () => activeSockets.delete(sock);
+    sock.once('close', untrack);
+    sock.once('error', untrack);
+    return sock;
+  }
 
   function pruneRecent() {
     const cutoff = Date.now() - RECENT_TTL_MS;
@@ -324,6 +335,8 @@ export async function startProxyServer(options = {}) {
     });
 
     upReq.on('upgrade', (upRes, upSocket, upHead) => {
+      trackSocket(upSocket);
+      trackSocket(clientSocket);
       onEvent({ event: 'WS_UPGRADE_OK', host, path: req.url });
       let respHead = `HTTP/1.1 ${upRes.statusCode} ${upRes.statusMessage || 'Switching Protocols'}\r\n`;
       for (let i = 0; i < upRes.rawHeaders.length; i += 2) {
@@ -576,16 +589,61 @@ export async function startProxyServer(options = {}) {
     }
     if (req.url === '/__shutdown' && req.method === 'POST') {
       if (!authOk) { res.writeHead(403); res.end('Forbidden'); return; }
-      res.writeHead(200, { 'content-type': 'application/json' });
+      res.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
       res.end(JSON.stringify({ ok: true }));
-      setTimeout(() => server.close(() => process.exit(0)), 50);
+      setTimeout(() => {
+        shutdownServer(500).finally(() => process.exit(0));
+      }, 30);
       return;
     }
     res.writeHead(400, { 'content-type': 'text/plain' });
     res.end('PII Agent Guard forward proxy');
   });
 
+  server.on('connection', (sock) => trackSocket(sock));
+
+  let shuttingDownPromise = null;
+  function shutdownServer(graceMs = 600) {
+    if (shuttingDownPromise) return shuttingDownPromise;
+    shuttingDownPromise = new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(forceTimer);
+        resolve();
+      };
+      const destroyAll = () => {
+        for (const isrv of innerServers) {
+          try { isrv.closeAllConnections?.(); isrv.close(); } catch {}
+        }
+        innerServers.clear();
+        for (const sock of [...activeSockets]) {
+          try { sock.destroy(); } catch {}
+        }
+        activeSockets.clear();
+        try { server.closeAllConnections?.(); } catch {}
+      };
+      // 유예 시간 내 기존 CONNECT/WebSocket/Keep-Alive 소켓이 닫히지 않으면 제품 소켓을 강제 정리해 포트·프로세스 잔류를 막는다.
+      const forceTimer = setTimeout(() => {
+        destroyAll();
+        finish();
+      }, graceMs);
+      forceTimer.unref?.();
+
+      try {
+        server.close(() => finish());
+        server.closeIdleConnections?.();
+      } catch {
+        destroyAll();
+        finish();
+      }
+    });
+    return shuttingDownPromise;
+  }
+
   server.on('connect', (req, clientSocket, head) => {
+    trackSocket(clientSocket);
     const raw = req.url || '';
     const lastColon = raw.lastIndexOf(':');
     const host = lastColon > 0 ? raw.slice(0, lastColon) : raw;
@@ -593,12 +651,12 @@ export async function startProxyServer(options = {}) {
 
     if (!shouldInspectHost(host)) {
       onEvent({ event: 'PASSTHROUGH', host, port });
-      const upstream = net.connect(port, host, () => {
+      const upstream = trackSocket(net.connect(port, host, () => {
         clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
         if (head?.length) upstream.write(head);
         upstream.pipe(clientSocket);
         clientSocket.pipe(upstream);
-      });
+      }));
       upstream.on('error', () => clientSocket.destroy());
       clientSocket.on('error', () => upstream.destroy());
       return;
@@ -606,17 +664,22 @@ export async function startProxyServer(options = {}) {
 
     clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
     const { certPem, keyPem } = getCert(host);
-    const tlsSocket = new tls.TLSSocket(clientSocket, {
+    const tlsSocket = trackSocket(new tls.TLSSocket(clientSocket, {
       isServer: true,
       cert: certPem,
       key: keyPem,
       ALPNProtocols: ['http/1.1'],
-    });
+    }));
     tlsSocket.on('error', (err) => onEvent({ event: 'TLS_ERROR', host, message: err.message }));
     if (head?.length) tlsSocket.unshift(head);
 
     const innerServer = http.createServer((innerReq, innerRes) => {
       handleDecryptedRequest(host, port, innerReq, innerRes);
+    });
+    innerServers.add(innerServer);
+    tlsSocket.once('close', () => {
+      innerServers.delete(innerServer);
+      try { innerServer.close(); } catch {}
     });
     innerServer.on('upgrade', (innerReq, innerSock, innerHead) => {
       handleUpgrade(host, port, innerReq, innerSock, innerHead);
@@ -637,6 +700,7 @@ export async function startProxyServer(options = {}) {
     proxyUrl: `http://127.0.0.1:${port}`,
     controlToken,
     ca,
-    close: () => new Promise((resolve) => server.close(() => resolve())),
+    activeSockets,
+    close: (graceMs = 600) => shutdownServer(graceMs),
   };
 }

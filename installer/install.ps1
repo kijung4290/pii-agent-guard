@@ -1,8 +1,22 @@
 ﻿# PII Agent Guard Windows 원클릭 설치기
-# 사용법: irm https://raw.githubusercontent.com/kijung4290/pii-agent-guard/main/installer/install.ps1 | iex
+# 기본 설치 (현재 PC 환경 자동 감지):
+#   irm https://raw.githubusercontent.com/kijung4290/pii-agent-guard/main/installer/install.ps1 | iex
+#
+# 맞춤 설치 예시 (설치 직후 환경 선택 창 열기 또는 옵션 지정):
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/kijung4290/pii-agent-guard/main/installer/install.ps1))) -Custom
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/kijung4290/pii-agent-guard/main/installer/install.ps1))) -Agents claude,antigravity -Ides vscode,antigravity -NoProxyEnv
 param(
   [string]$Repo = 'kijung4290/pii-agent-guard',
-  [string]$Mode = 'welfare'
+  [ValidateSet('welfare','strict','normal')][string]$Mode = 'welfare',
+  [ValidateSet('statusbar','card','tray')][string]$WidgetStyle = 'statusbar',
+  [string]$Agents = '',
+  [string]$Ides = '',
+  [string]$DockApps = '',
+  [switch]$NoPath,
+  [switch]$NoProxyEnv,
+  [switch]$NoShellProfile,
+  [switch]$NoAutoStart,
+  [switch]$Custom
 )
 
 $ErrorActionPreference = 'Stop'
@@ -50,9 +64,27 @@ if (Test-Path $targetExe) {
 }
 Move-Item -Path $tmpExe -Destination $targetExe -Force
 
-Write-Host '[PII Agent Guard] 초기 설정 및 프록시·위젯 시작 중...' -ForegroundColor Cyan
-& $targetExe init --mode $Mode --set-user-env --autostart
+Write-Host '[PII Agent Guard] 현재 PC 환경에 맞춰 초기 설정 적용 중...' -ForegroundColor Cyan
+$initArgs = @('init', '--mode', $Mode, '--widget-style', $WidgetStyle, '--set-user-env')
+if (-not $Agents -and -not $Ides -and -not $DockApps) {
+  $initArgs += '--auto-detect'
+}
+if ($Agents)   { $initArgs += @('--agents', $Agents) }
+if ($Ides)     { $initArgs += @('--ides', $Ides) }
+if ($DockApps) { $initArgs += @('--dock-apps', $DockApps) }
+if ($NoPath)         { $initArgs += '--no-path' }         else { $initArgs += '--add-path' }
+if ($NoProxyEnv)     { $initArgs += '--no-proxy-env' }    else { $initArgs += '--proxy-env' }
+if ($NoShellProfile) { $initArgs += '--no-shell-profile' } else { $initArgs += '--shell-profile' }
+if ($NoAutoStart)    { $initArgs += '--no-autostart' }    else { $initArgs += '--autostart' }
+
+& $targetExe @initArgs
 & $targetExe ensure
 
+if ($Custom) {
+  Write-Host '[PII Agent Guard] 환경 맞춤 설정 창을 엽니다...' -ForegroundColor Cyan
+  & $targetExe setup
+}
+
 Write-Host "`n[설치 완료] PII Agent Guard $tag 이(가) 설치되었습니다." -ForegroundColor Green
-Write-Host '이미 열려 있던 VS Code · Herdr · Orca · 터미널을 한 번 재시작해 주세요.' -ForegroundColor Yellow
+Write-Host '사용 환경·환경변수·하단 바 스타일을 직접 조정하려면: pii-guard setup' -ForegroundColor Cyan
+Write-Host '이미 열려 있던 VS Code · Antigravity IDE · Herdr · Orca · 터미널을 한 번 재시작해 주세요.' -ForegroundColor Yellow

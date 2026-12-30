@@ -1,4 +1,4 @@
-# PII Agent Guard (v0.2.2)
+# PII Agent Guard (v0.2.3)
 
 **Claude Code · Codex · Antigravity** (그리고 이를 감싸 실행하는 **Herdr · Orca · Paseo · VS Code · 터미널 · 데스크톱 앱**)에서 개인정보가 **AI 회사 서버로 전송되기 전에 내 PC에서 자동으로 가리거나 차단**하는 로컬 개인정보 필터입니다.
 
@@ -8,15 +8,20 @@
 
 ## 비개발자 빠른 설치 (사전 세팅 없음)
 
-### 방법 1: 설치 마법사 (권장)
+### 방법 1: 설치 마법사 (권장 — 본인 환경 맞춤 선택)
 1. [GitHub Releases](https://github.com/kijung4290/pii-agent-guard/releases/latest)에서 **`PII-Agent-Guard-Setup-x.y.z.exe`**를 내려받아 실행합니다.
    - *(Windows SmartScreen 파란 경고창이 뜨면 **추가 정보 → 실행**을 누르세요.)*
-2. 설치가 끝나면 **Claude Code · Codex · Antigravity · VS Code 하단 상태바 · 앱 창 자동 도킹 위젯**이 자동으로 연결·실행됩니다.
-3. 이미 열려 있던 **VS Code · Herdr · Orca · 데스크톱 앱 · 터미널**은 한 번 닫았다가 다시 열어 주세요.
+2. 설치 마법사가 **현재 PC에 설치된 도구(Claude · Codex · Antigravity · VS Code · Antigravity IDE · Cursor · Windsurf · Herdr · Orca 등)를 자동 감지**해 체크해 줍니다. 본인이 자주 쓰는 도구, 환경변수 등록 범위(`PATH` / 전역 프록시·CA), 하단 바 스타일(`VS Code 슬림 상태바` / `둥근 카드` / `트레이 전용`), 기본 보호 모드를 직접 고를 수 있습니다.
+3. 이미 열려 있던 **VS Code · Antigravity IDE · Cursor · Windsurf · Herdr · Orca · 데스크톱 앱 · 터미널**은 한 번 닫았다가 다시 열어 주세요.
+4. 설치 후에도 상태바의 **`환경`** 버튼 또는 터미널 **`pii-guard setup`**으로 언제든 바꿀 수 있습니다.
 
 ### 방법 2: PowerShell 1줄 설치
 ```powershell
+# 현재 PC 환경 자동 감지 설치
 irm https://raw.githubusercontent.com/kijung4290/pii-agent-guard/main/installer/install.ps1 | iex
+
+# 설치 직후 환경 맞춤 설정 창 바로 열기
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/kijung4290/pii-agent-guard/main/installer/install.ps1))) -Custom
 ```
 
 ---
@@ -27,10 +32,10 @@ irm https://raw.githubusercontent.com/kijung4290/pii-agent-guard/main/installer/
 |---|---|---|---|
 | **Claude Code CLI** (구독 로그인 / API 키) | ✅ 완전 지원 | 로컬 DLP 프록시(HTTP) + Hook | 프롬프트·파일 읽기·명령 출력 모두 자동 가림전송 / 차단 |
 | **Codex CLI** (구독 로그인 / API 키) | ✅ 완전 지원 | 로컬 DLP 프록시(WebSocket + HTTP) + Hook | WebSocket 및 HTTP 폴백 모두 자동 가림전송 / 차단 |
-| **Antigravity CLI / Antigravity IDE** | ✅ 지원 (Hook) | 공식 `hooks.json` (`PreInvocation` + `PreToolUse`) | `read_file`은 가린 사본 자동 전환, 프롬프트는 차단 + 가린 문장 클립보드 복사 *(아래 한계 참고)* |
-| **VS Code** (Claude Code / Codex 확장 · 통합 터미널) | ✅ 완전 지원 | 네이티브 하단 상태바 확장 + 앱 창 도킹 위젯 + 프록시/Hook | 설치 후 VS Code 1회 새로고침 필요 |
-| **Herdr** (`herdr-app` / `herdr-core`) | ✅ 완전 지원 | 기존 Herdr 상태 훅 보존 + 앱 창 도킹 위젯 + `pii-guard bar` | 설치 후 실행 중인 Herdr 1회 재시작 필요 |
-| **Orca** (Git Worktree 병렬 환경) | ✅ 완전 지원 | 전역 훅 + PATH Shim + 앱 창 도킹 위젯 + `pii-guard bar` | 새 워크트리가 생겨도 전역 설정으로 동일 적용 |
+| **Antigravity CLI / Antigravity IDE** | ✅ 지원 (Hook + 하단 상태바) | 공식 `hooks.json` (`PreInvocation` + `PreToolUse`) + **네이티브 하단 상태바 확장** | `read_file`은 가린 사본 자동 전환, 프롬프트는 차단 + 가린 문장 클립보드 복사 *(아래 한계 참고)* |
+| **VS Code · Cursor · Windsurf** | ✅ 완전 지원 | **네이티브 하단 상태바 확장** + 프록시/Hook | 설치 후 해당 IDE 1회 새로고침 필요 (네이티브 상태바가 있는 창에서는 도킹 바 중복 숨김) |
+| **Herdr** (`herdr-app` / `herdr-core`) | ✅ 완전 지원 | 기존 Herdr 상태 훅 보존 + **창 하단 밀착 슬림 상태바** + `pii-guard bar` | 설치 후 실행 중인 Herdr 1회 재시작 필요 |
+| **Orca** (Git Worktree 병렬 환경) | ✅ 완전 지원 | 전역 훅 + PATH Shim + **창 하단 밀착 슬림 상태바** + `pii-guard bar` | 새 워크트리가 생겨도 전역 설정으로 동일 적용 |
 | **Paseo** (로컬 데몬 · 모바일 원격 제어) | ✅ 완전 지원 | 전역 훅 + PATH Shim + 모바일 텍스트 차단 안내 | 원격 SSH/VPS 서버에서 실행 시 해당 서버에도 설치 필요 |
 | **Claude Desktop 앱 — 「Code」 탭 (로컬 세션)** | ✅ 지원 | `~/.claude/settings.json` 공유 (프록시 + Hook) | 앱 1회 완전 재시작 후 적용 |
 | **Claude Desktop 앱 — 일반 「Chat」 탭** | ❌ 미지원 | - | Electron 웹 채팅은 `settings.json`을 읽지 않음 → 웹 크롬 확장([personal-information-filter-in-ai](https://github.com/kijung4290/personal-information-filter-in-ai)) 사용 권장 |
@@ -43,27 +48,23 @@ irm https://raw.githubusercontent.com/kijung4290/pii-agent-guard/main/installer/
 
 ## 환경별 사용 방법
 
-### 1. VS Code에서 사용하기
-1. 설치 후 VS Code를 한 번 새로고침합니다(`Ctrl+Shift+P` → `Developer: Reload Window` 또는 재시작).
-2. **VS Code 창 오른쪽 아래 상태 표시줄**에 **`🛡️ PII ON · 가림전송 · 사회복지`** 버튼이 나타납니다.
-3. 상태바 버튼을 클릭하면 VS Code 상단에 제어 메뉴가 열립니다:
-   - **보호 켜기 / 끄기 (ON/OFF)** — VS Code나 에이전트를 재시작하지 않고 즉시 전환
+### 1. VS Code · Antigravity IDE · Cursor · Windsurf에서 사용하기
+1. 설치 시 선택한 IDE에 네이티브 하단 상태바 확장이 자동 설치됩니다. 해당 IDE를 한 번 새로고침하거나 재시작합니다.
+2. **IDE 창 오른쪽 아래 상태 표시줄**에 **`🛡️ PII ON · 가림전송 · 사회복지`** 버튼이 나타납니다. (네이티브 상태바가 설치된 IDE 창에서는 도킹 바가 중복으로 뜨지 않습니다.)
+3. 상태바 버튼을 클릭하면 제어 메뉴가 열립니다:
+   - **보호 켜기 / 끄기 (ON/OFF)** — 재시작 없이 즉시 전환
    - **가림전송 ↔ 전송차단 전환**
    - **보호 모드 전환** (`사회복지` / `엄격` / `일반`)
    - **최근 5분 가림·차단 내역 보기 & 가린 문장 클립보드 복사**
-   - **업데이트 확인 / 도움말 보기**
-4. VS Code 통합 터미널을 열면 자동으로 프록시 상태와 단축 명령어 안내 배너가 표시됩니다.
+   - **사용 환경 · 환경변수 · 하단 바 설정 열기** / 업데이트 확인 / 도움말 보기
 
-### 2. Herdr에서 사용하기
-1. 설치 후 이미 실행 중이던 **Herdr 앱(`herdr-app`)과 `herdr-core` 데몬을 한 번 재시작**합니다.
+### 2. Herdr · Orca · 데스크톱 앱 · 터미널에서 사용하기
+1. 설치 후 이미 실행 중이던 **Herdr 앱(`herdr-app`)과 `herdr-core` 데몬**을 한 번 재시작합니다.
    - 기존 Herdr의 상태 감지(Working / Blocked / Done) 훅은 자동으로 보존됩니다.
-2. **방법 A — 앱 창 자동 도킹 위젯 (기본)**: Herdr 창을 클릭해 활성화하면 **Herdr 창 안쪽 오른쪽 아래 모서리**에 슬라이드 토글 위젯이 자동으로 붙고, 바탕화면이나 브라우저로 전환하면 자동으로 숨겨집니다.
-   - 위치가 방해되면 작업표시줄 오른쪽 아래 방패 아이콘 우클릭 → **`도킹 위치 전환: 앱 오른쪽 아래 ↔ 앱 오른쪽 위`** 로 옮길 수 있습니다.
-3. **방법 B — Herdr 레이아웃 내부 고정 패널**: Herdr 화면에서 얇은 터미널 패널 1칸을 만들어 아래 명령을 실행하면 앱 레이아웃 안에 고정된 토글 바로 쓸 수 있습니다.
-   ```powershell
-   pii-guard bar
-   ```
-   - `Space`: ON/OFF 토글 · `A`: 가림전송/전송차단 · `M`: 모드 전환 · `R`: 최근 기록 · `H`: 도움말 · `Q`: 종료
+2. **방법 A — 창 맨 아래 밀착 슬림 상태바 (기본, VS Code 스타일)**: Herdr·Orca·Claude Desktop·Codex 앱·터미널 창을 활성화하면 **창 실제 하단 테두리 안쪽(높이 24px)**에 VS Code 상태바와 유사한 얇은 바가 자동으로 딱 붙습니다.
+   - **`PII ON/OFF`** 클릭으로 즉시 토글, **`가림전송`**, **`사회복지`**, **`기록 N`**, **`환경`**, **`규칙`** 버튼을 바로 쓸 수 있습니다.
+   - 작업표시줄 방패 아이콘 우클릭으로 **`창 하단 슬림 바 ↔ 둥근 카드`** 스타일 전환 및 **`오른쪽 아래 / 왼쪽 아래 / 오른쪽 위`** 위치 전환이 가능합니다.
+3. **방법 B — 앱 레이아웃 내부 고정 패널**: Herdr/Orca 화면에서 얇은 터미널 패널 1칸을 만들어 `pii-guard bar`를 실행하면 앱 레이아웃 안에 고정된 토글 바로 쓸 수 있습니다.
 
 ### 3. Orca · Paseo에서 사용하기
 - **Orca**: 작업마다 임시 Git Worktree를 만들어 실행하지만, 모든 훅과 프록시가 사용자 전역 경로 + `PATH` Shim으로 걸려 있어 새 워크트리에서도 자동 적용됩니다. Orca 창 활성화 시 도킹 위젯이 자동으로 따라붙으며, 내부 패널에서 `pii-guard bar`도 사용할 수 있습니다.
@@ -94,8 +95,10 @@ irm https://raw.githubusercontent.com/kijung4290/pii-agent-guard/main/installer/
 ```powershell
 pii-guard on                         # 보호 켜기 (프록시 자동 시작)
 pii-guard off                        # 보호 잠시 끄기 (재시작 없이 즉시 통과)
+pii-guard setup                      # 사용 환경·환경변수·IDE 확장·하단 바 맞춤 설정 창 열기
+pii-guard detect                     # 현재 PC 설치 환경 자동 감지
 pii-guard bar                        # Herdr·Orca·터미널 내장형 토글 바
-pii-guard widget                     # 플로팅 슬라이드 토글 위젯 열기
+pii-guard widget                     # 창 하단 밀착 상태바 / 플로팅 위젯 열기
 pii-guard status                     # 현재 상태·방식·모드·오늘 처리 건수
 pii-guard recent                     # 최근 5분 가림·차단 문장 확인
 pii-guard policy action mask|block   # 가림전송 / 전송차단 전환
@@ -125,7 +128,7 @@ pii-guard uninstall --remove-user-env  # 기존 훅을 보존하며 완전 제�
 2. **완전 로컬 · 원문 미저장**: 프록시는 내 PC(`127.0.0.1:18765`) 메모리에서만 돌며, 원문 개인정보는 디스크에 저장하지 않습니다. 최근 5분 기록은 가린 문장만 RAM 메모리에 보관 후 자동 폐기됩니다.
 3. **최소 권한 로컬 CA**: 로컬 CA는 OS 전역 인증서 저장소에 설치하지 않고, AI 에이전트 전용 환경변수(`NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `CODEX_CA_CERTIFICATE`)에만 적용합니다.
 4. **구독 로그인 호환**: 공식 비변조 클라이언트를 본인 구독 로그인 그대로 사용하며 OAuth 토큰을 저장·재사용하지 않습니다.
-5. **완전 제거**: Windows `설정 → 앱 및 기능`에서 제거하거나 `pii-guard uninstall --remove-user-env` 실행 시 기존 훅(Herdr 등)과 프로파일을 보존하며 깔끔하게 원복합니다.
+5. **완전 제거 및 안전한 환경 복원**: Windows `설정 → 앱 및 기능`에서 제거하거나 `pii-guard uninstall` 실행 시 최초 설치 전 사용자 환경변수(다른 로컬 프록시·기존 CA·PATH 순서)와 기존 훅(Herdr 등)을 보존하며 정밀 원복합니다. 제거 시 활성 소켓을 유예 후 정리해 프록시 프로세스가 남지 않도록 보장하며, 이미 실행 중이던 부모 앱(Herdr·`herdr-core`·VS Code·사례관리 비서실·터미널 등)은 이전 환경변수를 기억할 수 있으므로 완전 재시작 안내를 표시합니다.
 
 ---
 

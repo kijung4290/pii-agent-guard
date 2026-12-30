@@ -23,7 +23,7 @@ const {
 } = await import('../src/policy.mjs');
 const { decompressBody, extractInspectableContent, isInferencePath } = await import('../src/parser.mjs');
 const { evaluateHook } = await import('../src/hook.mjs');
-const { initAll, uninstallAll, runDoctor } = await import('../src/installer.mjs');
+const { computeEnvRestorePlan, detectInstalledEnvironment, initAll, uninstallAll, runDoctor } = await import('../src/installer.mjs');
 const { getPaths } = await import('../src/paths.mjs');
 
 let failed = 0;
@@ -177,6 +177,136 @@ await test('설치기 비파괴적 병합: 기존 Herdr 상태 훅 보존 및 un
   assert.equal(afterUninstall.hooks.UserPromptSubmit.length, 1);
   assert.equal(afterUninstall.hooks.UserPromptSubmit[0].hooks[0].command, 'herdr-hook --report-state', '제거 후에도 Herdr 훅 보존');
   assert.equal(afterUninstall.env, undefined, '우리 env만 제거됨');
+});
+
+await test('다중 IDE 네이티브 상태바 확장 · 맞춤 프로필 선택 · widget-dock.json 동기화', async () => {
+  process.env.PII_GUARD_SKIP_SYS_ENV = '1';
+  const paths = getPaths();
+  const ideExtRoots = [
+    path.join(paths.userHome, '.vscode', 'extensions'),
+    path.join(paths.userHome, '.antigravity', 'extensions'),
+    path.join(paths.userHome, '.antigravity-ide', 'extensions'),
+    path.join(paths.userHome, '.cursor', 'extensions'),
+    path.join(paths.userHome, '.windsurf', 'extensions'),
+  ];
+  for (const dir of ideExtRoots) {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'extensions.json'), '[]', 'utf8');
+  }
+
+  // 1) 감지 테스트
+  const detected = detectInstalledEnvironment(paths);
+  assert.ok(detected.ides.includes('vscode') && detected.ides.includes('antigravity') && detected.ides.includes('cursor') && detected.ides.includes('windsurf'));
+
+  // 2) 맞춤 선택: Claude + Antigravity만, IDE는 vscode + antigravity만, 전역 프록시 env 끔, 슬림 상태바
+  const res = initAll({
+    mode: 'welfare',
+    port: 19992,
+    agents: ['claude', 'antigravity'],
+    ides: ['vscode', 'antigravity'],
+    dockApps: ['herdr', 'terminal'],
+    widgetStyle: 'statusbar',
+    dockCorner: 'BottomLeft',
+    setUserEnv: true,
+    addPath: true,
+    setProxyEnv: false,
+    shellProfile: false,
+    hideOnNativeIde: true,
+  });
+
+  assert.equal(res.claude.skipped, undefined);
+  assert.equal(res.codex.skipped, true, '선택하지 않은 Codex는 건너뛰어야 함');
+  assert.equal(res.antigravity.skipped, undefined);
+  assert.equal(res.userEnv.addPath, true);
+  assert.equal(res.userEnv.setProxyEnv, false);
+  assert.deepEqual(res.installedNativeIdes.sort(), ['antigravity', 'vscode']);
+
+  // VS Code + Antigravity 양쪽 확장 폴더 및 extensions.json 등록 확인
+  for (const dir of [ideExtRoots[0], ideExtRoots[1], ideExtRoots[2]]) {
+    const extList = JSON.parse(fs.readFileSync(path.join(dir, 'extensions.json'), 'utf8'));
+    assert.ok(extList.some((e) => e.identifier?.id === 'local.pii-agent-guard-statusbar'), `${dir}에 확장 등록 필요`);
+  }
+  // 선택하지 않은 Cursor / Windsurf는 미설치 확인
+  for (const dir of [ideExtRoots[3], ideExtRoots[4]]) {
+    const extList = JSON.parse(fs.readFileSync(path.join(dir, 'extensions.json'), 'utf8'));
+    assert.equal(extList.length, 0);
+  }
+
+  // widget-dock.json 동기화 확인
+  const dock = JSON.parse(fs.readFileSync(res.widgetDockFile, 'utf8'));
+  assert.equal(dock.widgetStyle, 'statusbar');
+  assert.equal(dock.dockCorner, 'BottomLeft');
+  assert.deepEqual(dock.dockApps, ['herdr', 'terminal']);
+  assert.equal(dock.hideOnNativeIde, true);
+  assert.deepEqual(dock.installedNativeIdes.sort(), ['antigravity', 'vscode']);
+
+  // 3) preserveProfile: 업데이트 재적용 시 기존 맞춤 선택 보존
+  const res2 = initAll({ preserveProfile: true });
+  assert.deepEqual(res2.profile.agents, ['claude', 'antigravity']);
+  assert.equal(res2.profile.setProxyEnv, false);
+  assert.equal(res2.profile.widgetStyle, 'statusbar');
+
+  // doctor가 선택 안 한 Codex를 경고하지 않아야 함
+  const doc = await runDoctor({ running: true, proxyUrl: 'http://127.0.0.1:19992', pid: 4321 });
+  assert.ok(doc.checks.every((c) => c.ok), JSON.stringify(doc.checks));
+
+  // 전체 제거 시 모든 IDE 확장이 깨끗이 제거되어야 함
+  uninstallAll();
+  for (const dir of ideExtRoots) {
+    const extList = JSON.parse(fs.readFileSync(path.join(dir, 'extensions.json'), 'utf8'));
+    assert.equal(extList.length, 0, `${dir}에서 확장 제거 필요`);
+  }
+  delete process.env.PII_GUARD_SKIP_SYS_ENV;
+});
+
+await test('환경변수 스냅샷 정밀 원복: 다른 로컬 프록시·기존 CA·사용자 변경·PATH 순서 보존', () => {
+  const snapshot = {
+    shimsDir: 'C:\\Users\\Test\\AppData\\Local\\pii-agent-guard\\shims',
+    original: {
+      HTTPS_PROXY: { existed: true, value: 'http://corp-proxy.local:8080' },
+      HTTP_PROXY: { existed: false, value: null },
+      NO_PROXY: { existed: false, value: null },
+      NODE_EXTRA_CA_CERTS: { existed: true, value: 'C:\\corp\\root.pem' },
+      SSL_CERT_FILE: { existed: false, value: null },
+      CODEX_CA_CERTIFICATE: { existed: false, value: null },
+    },
+    applied: {
+      HTTPS_PROXY: 'http://127.0.0.1:18765',
+      HTTP_PROXY: 'http://127.0.0.1:18765',
+      NO_PROXY: 'localhost,127.0.0.1,::1,*.local',
+      NODE_EXTRA_CA_CERTS: 'C:\\Users\\Test\\AppData\\Local\\pii-agent-guard\\certs\\ca.pem',
+      SSL_CERT_FILE: 'C:\\Users\\Test\\AppData\\Local\\pii-agent-guard\\certs\\ca-bundle.pem',
+      CODEX_CA_CERTIFICATE: 'C:\\Users\\Test\\AppData\\Local\\pii-agent-guard\\certs\\ca-bundle.pem',
+    },
+  };
+
+  // 사용자가 HTTP_PROXY만 다른 로컬 프록시(127.0.0.1:4000)로 바꾼 상황
+  const currentEnv = {
+    Path: 'C:\\Users\\Test\\AppData\\Local\\pii-agent-guard\\shims;C:\\Tools;C:\\Program Files\\nodejs',
+    HTTPS_PROXY: 'http://127.0.0.1:18765',
+    HTTP_PROXY: 'http://127.0.0.1:4000',
+    NO_PROXY: 'localhost,127.0.0.1,::1,*.local',
+    NODE_EXTRA_CA_CERTS: 'C:\\Users\\Test\\AppData\\Local\\pii-agent-guard\\certs\\ca.pem',
+    SSL_CERT_FILE: 'C:\\Users\\Test\\AppData\\Local\\pii-agent-guard\\certs\\ca-bundle.pem',
+    CODEX_CA_CERTIFICATE: 'C:\\Users\\Test\\AppData\\Local\\pii-agent-guard\\certs\\ca-bundle.pem',
+  };
+
+  const plan = computeEnvRestorePlan(currentEnv, snapshot);
+  assert.equal(plan.actions.HTTPS_PROXY, 'http://corp-proxy.local:8080', '설치 전 원래 프록시 복원');
+  assert.equal(plan.actions.NODE_EXTRA_CA_CERTS, 'C:\\corp\\root.pem', '설치 전 원래 CA 복원');
+  assert.equal(plan.actions.SSL_CERT_FILE, null, '원래 없던 변수는 삭제');
+  assert.equal(Object.prototype.hasOwnProperty.call(plan.actions, 'HTTP_PROXY'), false, '사용자가 바꾼 127.0.0.1:4000은 건드리면 안 됨');
+  assert.ok(plan.skipped.includes('HTTP_PROXY'));
+  assert.equal(plan.nextPath, 'C:\\Tools;C:\\Program Files\\nodejs', 'shims만 제거하고 기존 PATH 순서 유지');
+
+  // 구버전(스냅샷 없음) 폴백에서도 다른 로컬 프록시(127.0.0.1:4000)는 보존해야 함
+  const fbPlan = computeEnvRestorePlan(
+    { HTTPS_PROXY: 'http://127.0.0.1:4000', HTTP_PROXY: 'http://127.0.0.1:18765' },
+    null,
+    { proxyUrl: 'http://127.0.0.1:18765' },
+  );
+  assert.equal(Object.prototype.hasOwnProperty.call(fbPlan.actions, 'HTTPS_PROXY'), false);
+  assert.equal(fbPlan.actions.HTTP_PROXY, null);
 });
 
 await test('실시간 업데이터: 모의 GitHub Releases SHA-256 검증 교체 및 변조 차단', async () => {

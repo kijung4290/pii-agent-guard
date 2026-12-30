@@ -202,9 +202,9 @@ export async function applyUpdate(options = {}) {
     throw err;
   }
 
-  // 4) 새 버전 바이너리로 설정(훅·위젯·VS Code 확장) 최신화 및 프록시·위젯 재시작
+  // 4) 새 버전 바이너리로 기존 맞춤 프로필을 보존하며 설정(훅·위젯·IDE 확장) 최신화 및 프록시·위젯 재시작
   if (!options.skipRestart) {
-    spawnSync(targetExe, ['init', '--set-user-env'], { stdio: 'ignore', windowsHide: true, timeout: 15000 });
+    spawnSync(targetExe, ['init', '--preserve-profile'], { stdio: 'ignore', windowsHide: true, timeout: 15000 });
     const relaunch = spawn(targetExe, ['ensure', '--quiet'], {
       detached: true,
       stdio: 'ignore',

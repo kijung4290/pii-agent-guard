@@ -20,7 +20,8 @@ import { launchWidget } from '../src/widget.mjs';
 import { runTuiBar } from '../src/tui-bar.mjs';
 import { APP_VERSION } from '../src/runtime.mjs';
 import { applyUpdate, checkForUpdate, cleanupOldBinary } from '../src/updater.mjs';
-import { initAll, runDoctor, uninstallAll } from '../src/installer.mjs';
+import { detectInstalledEnvironment, initAll, runDoctor, uninstallAll } from '../src/installer.mjs';
+import { getPaths } from '../src/paths.mjs';
 import {
   fetchRecentBlocked,
   getDaemonStatus,
@@ -34,10 +35,22 @@ const cmd = args[0] || 'help';
 
 function flagValue(name) {
   const idx = args.indexOf(name);
-  return idx >= 0 && args[idx + 1] ? args[idx + 1] : undefined;
+  return idx >= 0 && args[idx + 1] && !args[idx + 1].startsWith('--') ? args[idx + 1] : undefined;
 }
 function hasFlag(name) {
   return args.includes(name);
+}
+function parseCsvFlag(name) {
+  const raw = flagValue(name);
+  if (raw === undefined) return undefined;
+  const clean = raw.trim().toLowerCase();
+  if (!clean || clean === 'none' || clean === '-') return [];
+  return clean.split(',').map((s) => s.trim()).filter(Boolean);
+}
+function parseBoolPair(yesFlag, noFlag) {
+  if (hasFlag(yesFlag)) return true;
+  if (hasFlag(noFlag)) return false;
+  return undefined;
 }
 
 function printHelp() {
@@ -59,8 +72,10 @@ function printHelp() {
 [터미널 자주 쓰는 명령어]
   pii-guard on                         보호 켜기 (프록시 자동 시작)
   pii-guard off                        보호 잠시 끄기 (재시작 없이 즉시 해제)
+  pii-guard setup                      내 PC 환경 맞춤 설정 창 열기 (에이전트·IDE·환경변수·위젯)
+  pii-guard detect                     설치된 에이전트·IDE·오케스트레이터 자동 감지
   pii-guard bar                        Herdr·Orca·터미널 내장형 토글 바 실행 ([Space] ON/OFF)
-  pii-guard widget                     화면 옆 플로팅 슬라이드 토글 위젯 열기
+  pii-guard widget                     창 하단 밀착 상태바 / 플로팅 위젯 열기
   pii-guard status                     현재 보호 상태·모드·오늘 처리 건수 보기
   pii-guard recent                     최근 5분간 가림·차단된 문장 확인
   pii-guard policy action <mask|block> 가림전송(mask) / 전송차단(block) 전환
@@ -72,6 +87,10 @@ function printHelp() {
   pii-guard update [--check]           GitHub 최신 릴리스 확인 및 실시간 자동 업데이트
   pii-guard doctor                     프록시·인증서·3종 훅·Herdr/Orca/Paseo 진단
   pii-guard uninstall --remove-user-env  기존 훅을 보존하며 완전 제거
+
+[맞춤 초기 설정 예시 (본인 사용 환경만 선택)]
+  pii-guard init --auto-detect --set-user-env
+  pii-guard init --agents claude,antigravity --ides vscode,antigravity --no-proxy-env --widget-style statusbar
 
 [작동 방식 참고]
   - Claude Code · Codex: 가림전송 모드에서 [이름1], [전화번호1]로 자동 치환해 전송
@@ -141,27 +160,80 @@ async function main() {
       return;
     }
 
+    case 'detect': {
+      const info = detectInstalledEnvironment(getPaths());
+      if (hasFlag('--json')) {
+        console.log(JSON.stringify(info, null, 2));
+        return;
+      }
+      console.log('=== 현재 PC에서 감지된 AI 개발 환경 ===');
+      console.log(`  - AI 에이전트: ${info.agents.join(', ') || '없음'}`);
+      console.log(`  - 네이티브 하단 상태바 지원 IDE: ${info.ides.join(', ') || '없음'}`);
+      console.log(`  - 창 하단 도킹 대상 앱: ${info.dockApps.join(', ') || '없음'}`);
+      if (info.runningOrchestrators.length) {
+        console.log(`  - 실행 중인 오케스트레이터: ${info.runningOrchestrators.join(', ')}`);
+      }
+      return;
+    }
+
+    case 'setup': {
+      const res = launchWidget({ openSetup: true });
+      console.log(`[환경 맞춤 설정] 사용 환경 · 환경변수 · 상태바 설정 창을 열었습니다 (${res.script}).`);
+      return;
+    }
+
     case 'init': {
+      const addPath = parseBoolPair('--add-path', '--no-path');
+      const setProxyEnv = parseBoolPair('--proxy-env', '--no-proxy-env');
+      const shellProfile = parseBoolPair('--shell-profile', '--no-shell-profile');
+      const autostart = parseBoolPair('--autostart', '--no-autostart');
+      const hideOnNativeIde = parseBoolPair('--hide-on-native-ide', '--show-on-native-ide');
+
       const res = initAll({
         mode: flagValue('--mode'),
+        action: flagValue('--action'),
         port: flagValue('--port'),
+        agents: parseCsvFlag('--agents'),
+        ides: parseCsvFlag('--ides'),
+        dockApps: parseCsvFlag('--dock-apps'),
+        widgetStyle: flagValue('--widget-style'),
+        dockCorner: flagValue('--dock-corner'),
         setUserEnv: hasFlag('--set-user-env'),
-        autostart: hasFlag('--autostart'),
+        addPath,
+        setProxyEnv,
+        shellProfile,
+        autostart,
+        hideOnNativeIde,
+        autoDetect: hasFlag('--auto-detect'),
+        preserveProfile: hasFlag('--preserve-profile'),
       });
-      console.log('[완료] PII Agent Guard 초기 설정이 완료되었습니다.');
-      console.log(`  - 보호 모드: ${res.mode}`);
+      if (hasFlag('--json')) {
+        console.log(JSON.stringify({
+          mode: res.mode,
+          action: res.action,
+          proxyUrl: res.proxyUrl,
+          profile: res.profile,
+          installedNativeIdes: res.installedNativeIdes,
+          userEnv: res.userEnv,
+        }, null, 2));
+        return;
+      }
+      console.log('[완료] PII Agent Guard 환경 맞춤 설정이 완료되었습니다.');
+      console.log(`  - 보호 모드 / 방식: ${res.mode} / ${res.action === 'mask' ? '가림전송' : '전송차단'}`);
       console.log(`  - 로컬 프록시 주소: ${res.proxyUrl}`);
       console.log(`  - 로컬 CA 인증서: ${res.ca.caCertFile}`);
-      console.log(`  - Claude Code 설정: ${res.claude.file}`);
-      console.log(`  - Codex 훅 설정: ${res.codex.file}`);
-      console.log(`  - Antigravity 훅 설정: ${res.antigravity.file}`);
-      console.log(`  - PATH Shim 폴더: ${path.dirname(res.shims[0])}`);
-      if (res.vscodeExtension) {
-        console.log(`  - VS Code 하단 상태바 확장: ${res.vscodeExtension} (VS Code 새로고침 후 표시)`);
-      }
-      if (!res.userEnv.applied) {
+      console.log(`  - 선택된 AI 에이전트: ${res.profile.agents.join(', ') || '없음'}`);
+      console.log(`  - Claude Code 설정: ${res.claude.skipped ? '선택 안 함 (미적용)' : res.claude.file}`);
+      console.log(`  - Codex 훅 설정: ${res.codex.skipped ? '선택 안 함 (미적용)' : res.codex.file}`);
+      console.log(`  - Antigravity 훅 설정: ${res.antigravity.skipped ? '선택 안 함 (미적용)' : res.antigravity.file}`);
+      console.log(`  - PATH Shim 폴더: ${res.shims.length ? path.dirname(res.shims[0]) : '없음'}`);
+      console.log(`  - 네이티브 하단 상태바 확장 설치: ${res.installedNativeIdes.length ? res.installedNativeIdes.join(', ') + ' (해당 IDE 재시작/새로고침 후 표시)' : '없음'}`);
+      console.log(`  - 하단 상태바 위젯: ${res.profile.widgetStyle} (${res.profile.dockCorner}) · 도킹 앱: ${res.profile.dockApps.join(', ') || '없음'}`);
+      if (res.userEnv.applied) {
+        console.log(`  - Windows 사용자 환경변수: PATH=${res.userEnv.addPath ? '등록' : '미등록'}, 전역 프록시·CA=${res.userEnv.setProxyEnv ? '등록' : '미등록'}`);
+      } else {
         console.log('\n[Herdr · Orca · Paseo · Codex 전역 적용 안내]');
-        console.log('  `pii-guard init --set-user-env`를 실행하거나, 위 PATH Shim 폴더를 사용자 PATH 맨 앞에 추가하세요.');
+        console.log('  `pii-guard init --set-user-env` 또는 `pii-guard setup`에서 환경변수 등록을 켤 수 있습니다.');
       }
       if (res.runningOrchestrators.length) {
         console.log(`\n[주의] 실행 중인 오케스트레이터 감지: ${res.runningOrchestrators.join(', ')}`);
@@ -309,6 +381,7 @@ async function main() {
           updateRepo: p.prefs.updateRepo,
           proxyPort: p.prefs.proxyPort,
           inspectHosts: p.prefs.inspectHosts,
+          installProfile: p.prefs.installProfile,
           alwaysBlockCount: p.alwaysBlock.length,
           exceptionsCount: p.exceptions.length,
         }, null, 2));
@@ -375,12 +448,29 @@ async function main() {
     }
 
     case 'uninstall': {
-      await stopDaemon();
+      const stopRes = await stopDaemon();
+      const removeUserEnv = hasFlag('--keep-user-env') ? false : true;
       const res = uninstallAll({
         keepPolicy: hasFlag('--keep-policy'),
-        removeUserEnv: hasFlag('--remove-user-env'),
+        removeUserEnv,
       });
-      console.log('[제거 완료] PII Agent Guard 설정과 로컬 인증서를 정리했습니다.', res);
+      console.log('[제거 완료] PII Agent Guard 설정과 로컬 인증서를 복원·정리했습니다.');
+      if (!stopRes.stopped && stopRes.pid) {
+        console.warn(`[경고] ${stopRes.reason}`);
+      }
+      if (!removeUserEnv) {
+        console.log('[안내] --keep-user-env 옵션으로 Windows 사용자 환경변수(PATH·HTTPS_PROXY 등)와 로그인 자동 실행은 남겨 두었습니다.');
+      } else if (res.userEnv?.skipped?.length) {
+        console.log(`[안내] 사용자가 변경했거나 다른 프로그램의 환경변수는 보존했습니다: ${res.userEnv.skipped.join(', ')}`);
+      }
+      if (res.runningApps?.length) {
+        console.log('\n[중요 — 실행 중인 앱 재시작 안내]');
+        console.log('PII Agent Guard 설정을 복원했습니다. 이미 실행 중인 앱은 이전 프록시 주소를 기억하고 있어 연결이 실패할 수 있습니다.');
+        console.log('작업을 저장한 뒤 아래 앱과 백그라운드 프로세스를 완전히 종료하고 다시 열어 주세요. 새 탭만 열면 이전 설정이 남을 수 있습니다:');
+        for (const appName of res.runningApps) {
+          console.log(`  - ${appName}`);
+        }
+      }
       return;
     }
 

@@ -144,17 +144,71 @@ export async function startDaemon({ port } = {}) {
   throw new Error('로컬 DLP 프록시 데몬 시작 시간 초과');
 }
 
+function isPidAlive(pid) {
+  if (!pid || Number(pid) <= 0) return false;
+  try {
+    process.kill(Number(pid), 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+async function waitForDaemonExit(pid, port, timeoutMs = 2500) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const pidAlive = isPidAlive(pid);
+    let portAlive = false;
+    if (port) {
+      try {
+        const res = await localRequest(port, 'GET', '/__health');
+        portAlive = res.status === 200 && Boolean(res.data?.ok);
+      } catch {
+        portAlive = false;
+      }
+    }
+    if (!pidAlive && !portAlive) return true;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return !isPidAlive(pid);
+}
+
 export async function stopDaemon() {
   const current = await getDaemonStatus();
   if (!current.running) {
+    // 런타임 파일에 남은 stale PID가 여전히 소켓을 쥐고 있을 수 있으므로 확인 후 정리
+    const stalePid = current.stale?.pid;
+    if (stalePid && isPidAlive(stalePid)) {
+      try { process.kill(stalePid); } catch {}
+      const exited = await waitForDaemonExit(stalePid, current.stale?.port, 1500);
+      if (!exited) {
+        return { stopped: false, pid: stalePid, reason: `잔여 프록시 프로세스(PID ${stalePid}) 종료에 실패했습니다.` };
+      }
+    }
     clearRuntime();
     return { stopped: false, reason: '이미 중지되어 있습니다.' };
   }
+
   try {
     await localRequest(current.port, 'POST', '/__shutdown', current.controlToken);
   } catch {
-    try { process.kill(current.pid); } catch {}
+    // HTTP 종료 요청 실패 시 아래 PID 종료 경로로 폴백
   }
+
+  let exited = await waitForDaemonExit(current.pid, current.port, 2000);
+  if (!exited && isPidAlive(current.pid)) {
+    try { process.kill(current.pid); } catch {}
+    exited = await waitForDaemonExit(current.pid, current.port, 1500);
+  }
+
+  if (!exited) {
+    return {
+      stopped: false,
+      pid: current.pid,
+      reason: `프록시 데몬(PID ${current.pid})이 유예 시간 내에 종료되지 않았습니다. 작업 관리자에서 pii-guard.exe를 확인해 주세요.`,
+    };
+  }
+
   clearRuntime();
   return { stopped: true, pid: current.pid };
 }

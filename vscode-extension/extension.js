@@ -166,7 +166,11 @@ function activate(context) {
         id: 'recent',
       },
       {
-        label: '$(window) 바탕화면 플로팅 위젯 열기',
+        label: '$(sliders) 사용 환경 · 환경변수 · 하단 바 설정 열기',
+        id: 'setup',
+      },
+      {
+        label: '$(window) 하단 도킹 위젯 다시 열기',
         id: 'widget',
       },
       {
@@ -191,6 +195,8 @@ function activate(context) {
         await runGuardCli(['policy', 'action', actNext]);
       } else if (chosen.id.startsWith('mode:')) {
         await runGuardCli(['policy', 'mode', chosen.id.slice(5)]);
+      } else if (chosen.id === 'setup') {
+        await runGuardCli(['setup']);
       } else if (chosen.id === 'widget') {
         await runGuardCli(['widget']);
       } else if (chosen.id === 'recent') {

@@ -327,6 +327,17 @@ try {
     assert.ok(authed.items.length >= 3);
     assert.ok(authed.items.some((i) => i.masked && i.masked.includes('[이름1]')));
   });
+
+  await test('활성 CONNECT/WebSocket 소켓이 열려 있어도 close() 유예 후 소켓을 강제 정리하며 즉시 종료됨', async () => {
+    const danglingSock = await connectViaProxy('localhost', upstreamPort);
+    const closedPromise = new Promise((resolve) => danglingSock.once('close', resolve));
+    const started = Date.now();
+    await proxy.close(200);
+    await Promise.race([closedPromise, new Promise((_, rej) => setTimeout(() => rej(new Error('잔여 소켓 미종료')), 1500))]);
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 1500, `종료 지연 발생: ${elapsed}ms`);
+    assert.equal(proxy.activeSockets.size, 0, '활성 소켓 추적이 모두 비워져야 함');
+  });
 } finally {
   proxy.server.closeAllConnections?.();
   proxy.close().catch(() => {});

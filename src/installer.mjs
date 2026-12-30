@@ -5,10 +5,26 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { PACKAGE_ROOT, getPaths, isAsciiPath } from './paths.mjs';
 import { getSelfInvoke, isStandaloneExe, readAssetText } from './runtime.mjs';
 import { ensureLocalCA } from './cert.mjs';
-import { loadPolicy, savePolicy } from './policy.mjs';
+import {
+  DEFAULT_INSTALL_PROFILE,
+  VALID_AGENTS,
+  VALID_DOCK_APPS,
+  VALID_IDES,
+  loadPolicy,
+  normalizeInstallProfile,
+  savePolicy,
+} from './policy.mjs';
 
 export const HOOK_MARKER = 'pii-agent-guard';
 export const NO_PROXY_VALUE = 'localhost,127.0.0.1,::1,*.local';
+export const PROXY_ENV_KEYS = [
+  'HTTPS_PROXY',
+  'HTTP_PROXY',
+  'NO_PROXY',
+  'NODE_EXTRA_CA_CERTS',
+  'SSL_CERT_FILE',
+  'CODEX_CA_CERTIFICATE',
+];
 
 function ensureDir(filePath) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -125,15 +141,19 @@ export function uninstallClaudeConfig(paths) {
   }
 
   if (data.env && typeof data.env === 'object') {
-    for (const key of ['HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'CODEX_CA_CERTIFICATE']) {
+    const policy = loadPolicy();
+    const guardProxy = `http://127.0.0.1:${policy.prefs?.proxyPort || 18765}`;
+    const snap = readEnvSnapshot(paths);
+    const appliedProxy = snap?.applied?.HTTPS_PROXY || guardProxy;
+    for (const key of PROXY_ENV_KEYS) {
       const val = String(data.env[key] || '');
-      if (
-        val.startsWith('http://127.0.0.1:')
+      const isOurs = val === guardProxy
+        || val === appliedProxy
         || val === NO_PROXY_VALUE
         || val === paths.caCertFile
         || val === paths.caBundleFile
-        || val.includes('pii-agent-guard')
-      ) {
+        || val.includes('pii-agent-guard');
+      if (isOurs) {
         delete data.env[key];
       }
     }
@@ -210,6 +230,117 @@ export function uninstallAntigravityConfig(paths) {
   delete data[HOOK_MARKER];
   fs.writeFileSync(paths.antigravityHooks, JSON.stringify(data, null, 2), 'utf8');
   return true;
+}
+
+function getIdeExtensionRoots(userHome) {
+  return {
+    vscode: [path.join(userHome, '.vscode', 'extensions')],
+    antigravity: [
+      path.join(userHome, '.antigravity', 'extensions'),
+      path.join(userHome, '.antigravity-ide', 'extensions'),
+    ],
+    cursor: [path.join(userHome, '.cursor', 'extensions')],
+    windsurf: [path.join(userHome, '.windsurf', 'extensions')],
+  };
+}
+
+function hasCommandInPath(cmd) {
+  try {
+    const tool = process.platform === 'win32' ? 'where.exe' : 'which';
+    const r = spawnSync(tool, [cmd], { encoding: 'utf8', timeout: 3000, windowsHide: true });
+    return r.status === 0 && Boolean((r.stdout || '').trim());
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 현재 PC에 설치된 AI 에이전트 · VS Code 계열 IDE · 오케스트레이터/데스크톱 앱을 자동 감지한다.
+ */
+export function detectInstalledEnvironment(paths = getPaths()) {
+  const home = paths.userHome;
+  const localApp = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+  const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+  const running = detectRunningOrchestrators();
+
+  const agents = [];
+  if (
+    fs.existsSync(path.join(home, '.claude'))
+    || fs.existsSync(path.join(appData, 'Claude'))
+    || hasCommandInPath('claude')
+  ) agents.push('claude');
+
+  if (
+    fs.existsSync(path.join(home, '.codex'))
+    || hasCommandInPath('codex')
+  ) agents.push('codex');
+
+  if (
+    fs.existsSync(path.join(home, '.gemini'))
+    || fs.existsSync(path.join(home, '.antigravity'))
+    || fs.existsSync(path.join(home, '.antigravity-ide'))
+    || fs.existsSync(path.join(localApp, 'Programs', 'antigravity'))
+  ) agents.push('antigravity');
+
+  const ideRoots = getIdeExtensionRoots(home);
+  const ides = [];
+  if (ideRoots.vscode.some((d) => fs.existsSync(d)) || fs.existsSync(path.join(localApp, 'Programs', 'Microsoft VS Code'))) {
+    ides.push('vscode');
+  }
+  if (ideRoots.antigravity.some((d) => fs.existsSync(d)) || fs.existsSync(path.join(localApp, 'Programs', 'antigravity'))) {
+    ides.push('antigravity');
+  }
+  if (
+    ideRoots.cursor.some((d) => fs.existsSync(d))
+    || fs.existsSync(path.join(home, '.cursor'))
+    || fs.existsSync(path.join(localApp, 'Programs', 'cursor'))
+  ) {
+    ides.push('cursor');
+  }
+  if (
+    ideRoots.windsurf.some((d) => fs.existsSync(d))
+    || fs.existsSync(path.join(appData, 'Windsurf'))
+  ) {
+    ides.push('windsurf');
+  }
+
+  const dockApps = [];
+  if (
+    running.includes('herdr')
+    || fs.existsSync(path.join(home, '.herdr'))
+    || fs.existsSync(path.join(localApp, 'Programs', 'herdr-app'))
+    || fs.existsSync(path.join(localApp, 'herdr-core'))
+  ) dockApps.push('herdr');
+
+  if (
+    running.includes('orca')
+    || fs.existsSync(path.join(home, '.orca'))
+    || fs.existsSync(path.join(appData, 'orca'))
+    || fs.existsSync(path.join(localApp, 'Orca'))
+  ) dockApps.push('orca');
+
+  if (
+    running.includes('paseo')
+    || fs.existsSync(path.join(home, '.paseo'))
+    || fs.existsSync(path.join(appData, 'paseo'))
+  ) dockApps.push('paseo');
+
+  if (fs.existsSync(path.join(appData, 'Claude')) || fs.existsSync(path.join(localApp, 'Claude'))) {
+    dockApps.push('claude');
+  }
+  if (fs.existsSync(path.join(home, '.codex', 'packages', 'app-server-daemon'))) {
+    dockApps.push('codex');
+  }
+  if (process.platform === 'win32') {
+    dockApps.push('terminal');
+  }
+
+  return {
+    agents: agents.length ? agents : [...VALID_AGENTS],
+    ides,
+    dockApps: dockApps.length ? dockApps : ['terminal'],
+    runningOrchestrators: running,
+  };
 }
 
 /**
@@ -320,43 +451,187 @@ export function uninstallShims(paths) {
   return false;
 }
 
+function getEnvSnapshotFile(paths) {
+  return path.join(paths.dataDir, 'env-snapshot.json');
+}
+
+export function readEnvSnapshot(paths) {
+  return readJsonSafe(getEnvSnapshotFile(paths), null);
+}
+
 /**
- * Windows 사용자 환경변수(HKCU\Environment)에 shimsDir(PATH 최앞단) 및 프록시 변수를 등록한다.
+ * 스냅샷 기반 정밀 원복 계획 계산 (순수 함수 — 단위 테스트 가능).
+ * - 현재 값이 제품이 기록한 정확한 값(applied[key])과 일치할 때만 설치 전 original[key]로 복원한다.
+ * - 사용자가 값을 직접 변경했거나 다른 로컬 프록시(예: 127.0.0.1:4000)를 쓰면 절대 건드리지 않는다.
+ * - PATH는 제품 shimsDir 항목만 제거하고 기존 순서를 그대로 보존한다.
  */
-export function applyWindowsUserEnv(paths, proxyUrl, ca) {
-  if (process.platform !== 'win32') return { applied: false, reason: 'Windows 전용 옵션입니다.' };
+export function computeEnvRestorePlan(currentEnv, snapshot, fallbackInfo = {}) {
+  const actions = {};
+  const skipped = [];
+  const applied = snapshot?.applied || {};
+  const original = snapshot?.original || {};
+
+  for (const key of PROXY_ENV_KEYS) {
+    const cur = currentEnv[key] ?? null;
+    if (cur === null || cur === '') continue;
+
+    let matchesApplied = false;
+    if (Object.prototype.hasOwnProperty.call(applied, key) && applied[key]) {
+      matchesApplied = cur === applied[key];
+    } else {
+      // 구버전(스냅샷 없음) 업그레이드 폴백: 정확한 제품 포트/경로만 판별 (127.0.0.1:* 일괄 삭제 금지)
+      const fbProxy = fallbackInfo.proxyUrl || '';
+      matchesApplied = (
+        (fbProxy && cur === fbProxy)
+        || (fallbackInfo.caCertFile && cur === fallbackInfo.caCertFile)
+        || (fallbackInfo.caBundleFile && cur === fallbackInfo.caBundleFile)
+        || cur === NO_PROXY_VALUE
+        || cur.includes('pii-agent-guard')
+      );
+    }
+
+    if (matchesApplied) {
+      const origEntry = original[key];
+      actions[key] = origEntry && origEntry.existed ? origEntry.value : null;
+    } else {
+      skipped.push(key);
+    }
+  }
+
+  let nextPath;
+  const shimsDir = snapshot?.shimsDir || fallbackInfo.shimsDir || '';
+  if (shimsDir && typeof currentEnv.Path === 'string') {
+    const parts = currentEnv.Path.split(';').filter((p) => p !== '');
+    const filtered = parts.filter((p) => p.toLowerCase() !== shimsDir.toLowerCase());
+    if (filtered.length !== parts.length) {
+      nextPath = filtered.join(';');
+    }
+  }
+
+  return { actions, nextPath, skipped };
+}
+
+function readWindowsUserEnvMap() {
   const ps = [
-    `$shims = '${paths.shimsDir.replace(/'/g, "''")}'`,
-    `$cur = [Environment]::GetEnvironmentVariable('Path', 'User')`,
-    `$parts = @(); if ($cur) { $parts = $cur -split ';' | Where-Object { $_ -and ($_ -ne $shims) } }`,
-    `$newPath = (@($shims) + $parts) -join ';'`,
-    `[Environment]::SetEnvironmentVariable('Path', $newPath, 'User')`,
-    `[Environment]::SetEnvironmentVariable('HTTPS_PROXY', '${proxyUrl}', 'User')`,
-    `[Environment]::SetEnvironmentVariable('HTTP_PROXY', '${proxyUrl}', 'User')`,
-    `[Environment]::SetEnvironmentVariable('NO_PROXY', '${NO_PROXY_VALUE}', 'User')`,
-    `[Environment]::SetEnvironmentVariable('NODE_EXTRA_CA_CERTS', '${ca.caCertFile.replace(/'/g, "''")}', 'User')`,
-    `[Environment]::SetEnvironmentVariable('SSL_CERT_FILE', '${ca.caBundleFile.replace(/'/g, "''")}', 'User')`,
-    `[Environment]::SetEnvironmentVariable('CODEX_CA_CERTIFICATE', '${ca.caBundleFile.replace(/'/g, "''")}', 'User')`,
+    `$keys = @('Path','HTTPS_PROXY','HTTP_PROXY','NO_PROXY','NODE_EXTRA_CA_CERTS','SSL_CERT_FILE','CODEX_CA_CERTIFICATE')`,
+    `$out = [ordered]@{}`,
+    `foreach ($k in $keys) { $out[$k] = [Environment]::GetEnvironmentVariable($k, 'User') }`,
+    `$out | ConvertTo-Json -Compress`,
   ].join('; ');
-  execFileSync('powershell', ['-NoProfile', '-Command', ps], { stdio: 'pipe' });
-  return { applied: true };
+  const raw = execFileSync('powershell', ['-NoProfile', '-Command', ps], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  return raw ? JSON.parse(raw) : {};
+}
+
+function writeWindowsUserEnvChanges(changes) {
+  const lines = [];
+  for (const [k, v] of Object.entries(changes)) {
+    if (v === null || v === undefined) {
+      lines.push(`[Environment]::SetEnvironmentVariable('${k}', $null, 'User')`);
+    } else {
+      lines.push(`[Environment]::SetEnvironmentVariable('${k}', '${String(v).replace(/'/g, "''")}', 'User')`);
+    }
+  }
+  if (!lines.length) return;
+  execFileSync('powershell', ['-NoProfile', '-Command', lines.join('; ')], { stdio: 'pipe' });
+}
+
+/**
+ * Windows 사용자 환경변수(HKCU\Environment)에 shimsDir(PATH 최앞단) 및/또는 프록시 변수를 선택적으로 등록·복원한다.
+ * 최초 설치 전 값은 env-snapshot.json에 보존하며, 업데이트/재실행 시 최초 백업을 덮어쓰지 않는다.
+ */
+export function applyWindowsUserEnv(paths, proxyUrl, ca, { addPath = true, setProxyEnv = true } = {}) {
+  if (process.platform !== 'win32') return { applied: false, reason: 'Windows 전용 옵션입니다.' };
+  if (process.env.PII_GUARD_SKIP_SYS_ENV === '1') {
+    return { applied: true, addPath, setProxyEnv, skippedForTest: true };
+  }
+
+  const currentEnv = readWindowsUserEnvMap();
+  const snapFile = getEnvSnapshotFile(paths);
+  let snapshot = readEnvSnapshot(paths);
+  if (!snapshot || !snapshot.original) {
+    const original = {};
+    for (const k of PROXY_ENV_KEYS) {
+      const val = currentEnv[k];
+      original[k] = { existed: val !== null && val !== undefined && val !== '', value: val ?? null };
+    }
+    snapshot = {
+      version: 1,
+      createdAt: new Date().toISOString(),
+      shimsDir: paths.shimsDir,
+      original,
+      applied: {},
+    };
+  }
+
+  const desiredProxyValues = {
+    HTTPS_PROXY: proxyUrl,
+    HTTP_PROXY: proxyUrl,
+    NO_PROXY: NO_PROXY_VALUE,
+    NODE_EXTRA_CA_CERTS: ca.caCertFile,
+    SSL_CERT_FILE: ca.caBundleFile,
+    CODEX_CA_CERTIFICATE: ca.caBundleFile,
+  };
+
+  const changes = {};
+  const curPath = typeof currentEnv.Path === 'string' ? currentEnv.Path : '';
+  const parts = curPath ? curPath.split(';').filter((p) => p && p.toLowerCase() !== paths.shimsDir.toLowerCase()) : [];
+  if (addPath) {
+    changes.Path = [paths.shimsDir, ...parts].join(';');
+    snapshot.shimsDir = paths.shimsDir;
+  } else {
+    changes.Path = parts.join(';');
+  }
+
+  if (setProxyEnv) {
+    for (const [k, v] of Object.entries(desiredProxyValues)) {
+      changes[k] = v;
+      snapshot.applied[k] = v;
+    }
+  } else {
+    const plan = computeEnvRestorePlan(currentEnv, snapshot, {
+      proxyUrl,
+      caCertFile: ca.caCertFile,
+      caBundleFile: ca.caBundleFile,
+      shimsDir: paths.shimsDir,
+    });
+    for (const [k, v] of Object.entries(plan.actions)) {
+      changes[k] = v;
+      delete snapshot.applied[k];
+    }
+  }
+
+  writeWindowsUserEnvChanges(changes);
+  ensureDir(snapFile);
+  fs.writeFileSync(snapFile, JSON.stringify(snapshot, null, 2), 'utf8');
+  return { applied: true, addPath, setProxyEnv };
 }
 
 export function removeWindowsUserEnv(paths) {
-  if (process.platform !== 'win32') return { removed: false };
-  const ps = [
-    `$shims = '${paths.shimsDir.replace(/'/g, "''")}'`,
-    `$cur = [Environment]::GetEnvironmentVariable('Path', 'User')`,
-    `if ($cur) { $parts = $cur -split ';' | Where-Object { $_ -and ($_ -ne $shims) }; [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'User') }`,
-    `foreach ($k in @('HTTPS_PROXY','HTTP_PROXY','NO_PROXY','NODE_EXTRA_CA_CERTS','SSL_CERT_FILE','CODEX_CA_CERTIFICATE')) {`,
-    `  $v = [Environment]::GetEnvironmentVariable($k, 'User')`,
-    `  if ($v -and ($v.StartsWith('http://127.0.0.1:') -or $v -eq '${NO_PROXY_VALUE}' -or $v.Contains('pii-agent-guard'))) {`,
-    `    [Environment]::SetEnvironmentVariable($k, $null, 'User')`,
-    `  }`,
-    `}`,
-  ].join('; ');
-  execFileSync('powershell', ['-NoProfile', '-Command', ps], { stdio: 'pipe' });
-  return { removed: true };
+  if (process.platform !== 'win32') return { removed: false, restored: [], skipped: [] };
+  if (process.env.PII_GUARD_SKIP_SYS_ENV === '1') {
+    return { removed: true, restored: [], skipped: [], skippedForTest: true };
+  }
+  const currentEnv = readWindowsUserEnvMap();
+  const snapshot = readEnvSnapshot(paths);
+  const policy = loadPolicy();
+  const plan = computeEnvRestorePlan(currentEnv, snapshot, {
+    proxyUrl: `http://127.0.0.1:${policy.prefs?.proxyPort || 18765}`,
+    caCertFile: paths.caCertFile,
+    caBundleFile: paths.caBundleFile,
+    shimsDir: paths.shimsDir,
+  });
+
+  const changes = { ...plan.actions };
+  if (plan.nextPath !== undefined) {
+    changes.Path = plan.nextPath;
+  }
+  writeWindowsUserEnvChanges(changes);
+  return {
+    removed: true,
+    restored: Object.keys(plan.actions),
+    pathCleaned: plan.nextPath !== undefined,
+    skipped: plan.skipped,
+  };
 }
 
 const PROFILE_START = '# >>> pii-agent-guard >>>';
@@ -456,9 +731,7 @@ function toVscodePosixPath(winPath) {
   return norm;
 }
 
-export function installVscodeExtension(paths) {
-  const srcDir = path.join(PACKAGE_ROOT, 'vscode-extension');
-  const extRoot = path.join(paths.userHome, '.vscode', 'extensions');
+function installExtensionToRoot(extRoot, srcDir) {
   if (!fs.existsSync(extRoot)) return null;
   if (!isStandaloneExe() && !fs.existsSync(srcDir)) return null;
   const destDir = path.join(extRoot, VSCODE_EXT_FOLDER);
@@ -468,7 +741,7 @@ export function installVscodeExtension(paths) {
     fs.writeFileSync(path.join(destDir, name), content, 'utf8');
   }
 
-  // 최신 VS Code는 extensions.json에 등록되어 있어야 로컬 확장을 인식·로드한다.
+  // 최신 VS Code 계열 IDE(VS Code·Antigravity·Cursor·Windsurf)는 extensions.json에 등록되어 있어야 로컬 확장을 로드한다.
   const extJsonFile = path.join(extRoot, 'extensions.json');
   try {
     const list = fs.existsSync(extJsonFile) ? JSON.parse(fs.readFileSync(extJsonFile, 'utf8')) : [];
@@ -499,8 +772,7 @@ export function installVscodeExtension(paths) {
   return destDir;
 }
 
-export function uninstallVscodeExtension(paths) {
-  const extRoot = path.join(paths.userHome, '.vscode', 'extensions');
+function uninstallExtensionFromRoot(extRoot) {
   const destDir = path.join(extRoot, VSCODE_EXT_FOLDER);
   let removed = false;
   if (fs.existsSync(destDir)) {
@@ -523,62 +795,241 @@ export function uninstallVscodeExtension(paths) {
   return removed;
 }
 
-export function initAll({ mode, port, setUserEnv = false, autostart = false } = {}) {
+/**
+ * 선택된 VS Code 계열 IDE(VS Code·Antigravity IDE·Cursor·Windsurf)에 네이티브 하단 상태바 확장을 설치하고,
+ * 선택 해제된 IDE에서는 기존 확장을 깔끔하게 제거한다.
+ */
+export function installIdeExtensions(paths, targetIdes = VALID_IDES) {
+  const srcDir = path.join(PACKAGE_ROOT, 'vscode-extension');
+  const roots = getIdeExtensionRoots(paths.userHome);
+  const selected = new Set(Array.isArray(targetIdes) ? targetIdes : VALID_IDES);
+  const installed = {};
+  const installedNames = [];
+
+  for (const ide of VALID_IDES) {
+    const ideRoots = roots[ide] || [];
+    if (selected.has(ide)) {
+      const dirs = [];
+      for (const extRoot of ideRoots) {
+        // Cursor처럼 상위 폴더(~/.cursor)만 있고 extensions가 아직 없는 경우 자동 생성
+        const parentDir = path.dirname(extRoot);
+        if (!fs.existsSync(extRoot) && ide === 'cursor' && fs.existsSync(parentDir)) {
+          fs.mkdirSync(extRoot, { recursive: true });
+        }
+        const dest = installExtensionToRoot(extRoot, srcDir);
+        if (dest) dirs.push(dest);
+      }
+      if (dirs.length) {
+        installed[ide] = dirs;
+        installedNames.push(ide);
+      }
+    } else {
+      for (const extRoot of ideRoots) {
+        uninstallExtensionFromRoot(extRoot);
+      }
+    }
+  }
+  return { installed, installedNames };
+}
+
+export function uninstallIdeExtensions(paths, targetIdes = VALID_IDES) {
+  const roots = getIdeExtensionRoots(paths.userHome);
+  const removed = [];
+  for (const ide of targetIdes) {
+    for (const extRoot of roots[ide] || []) {
+      if (uninstallExtensionFromRoot(extRoot)) removed.push(ide);
+    }
+  }
+  return [...new Set(removed)];
+}
+
+export function installVscodeExtension(paths) {
+  const res = installIdeExtensions(paths, ['vscode']);
+  return res.installed.vscode?.[0] || null;
+}
+
+export function uninstallVscodeExtension(paths) {
+  return uninstallIdeExtensions(paths, ['vscode']).length > 0;
+}
+
+/**
+ * 실행 중인 위젯(widget.ps1)이 즉시 읽을 수 있도록 도킹·스타일 설정 파일(widget-dock.json)을 동기화한다.
+ */
+export function syncWidgetDockConfig(paths, profile) {
+  const dockFile = path.join(paths.dataDir, 'widget-dock.json');
+  const prev = readJsonSafe(dockFile, {});
+  const next = {
+    dockToApps: typeof prev.dockToApps === 'boolean' ? prev.dockToApps : true,
+    dockCorner: profile.dockCorner || prev.dockCorner || 'BottomRight',
+    widgetStyle: profile.widgetStyle || prev.widgetStyle || 'statusbar',
+    dockApps: Array.isArray(profile.dockApps) ? profile.dockApps : [...VALID_DOCK_APPS],
+    hideOnNativeIde: typeof profile.hideOnNativeIde === 'boolean' ? profile.hideOnNativeIde : true,
+    installedNativeIdes: Array.isArray(profile.installedNativeIdes) ? profile.installedNativeIdes : [],
+  };
+  ensureDir(dockFile);
+  fs.writeFileSync(dockFile, JSON.stringify(next, null, 2), 'utf8');
+  return dockFile;
+}
+
+export function initAll(options = {}) {
+  const {
+    mode,
+    action,
+    port,
+    setUserEnv = false,
+    addPath,
+    setProxyEnv,
+    shellProfile,
+    autostart,
+    agents,
+    ides,
+    dockApps,
+    widgetStyle,
+    dockCorner,
+    hideOnNativeIde,
+    preserveProfile = false,
+    autoDetect = false,
+  } = options;
+
   const paths = getPaths();
   let state = loadPolicy();
+  const prevProfile = normalizeInstallProfile(state.prefs.installProfile, DEFAULT_INSTALL_PROFILE);
+  const detected = autoDetect ? detectInstalledEnvironment(paths) : null;
+
+  const nextProfile = normalizeInstallProfile({
+    agents: agents ?? (preserveProfile ? prevProfile.agents : (detected ? detected.agents : prevProfile.agents)),
+    ides: ides ?? (preserveProfile ? prevProfile.ides : (detected ? detected.ides : prevProfile.ides)),
+    dockApps: dockApps ?? (preserveProfile ? prevProfile.dockApps : (detected ? detected.dockApps : prevProfile.dockApps)),
+    addPath: typeof addPath === 'boolean' ? addPath : prevProfile.addPath,
+    setProxyEnv: typeof setProxyEnv === 'boolean' ? setProxyEnv : prevProfile.setProxyEnv,
+    shellProfile: typeof shellProfile === 'boolean' ? shellProfile : prevProfile.shellProfile,
+    autostart: typeof autostart === 'boolean' ? autostart : prevProfile.autostart,
+    widgetStyle: widgetStyle || prevProfile.widgetStyle,
+    dockCorner: dockCorner || prevProfile.dockCorner,
+    hideOnNativeIde: typeof hideOnNativeIde === 'boolean' ? hideOnNativeIde : prevProfile.hideOnNativeIde,
+  }, prevProfile);
+
   if (mode) {
     state.prefs.mode = mode;
     state.prefs.sensitiveAlone = mode !== 'normal';
     state.prefs.blockUnreadableFiles = mode === 'strict';
   }
+  if (action && ['mask', 'block'].includes(action)) {
+    state.prefs.action = action;
+  }
   if (port) state.prefs.proxyPort = Number(port);
-  state = savePolicy(state);
 
   const proxyUrl = `http://127.0.0.1:${state.prefs.proxyPort}`;
   const ca = ensureLocalCA();
 
-  const claude = installClaudeConfig(paths, proxyUrl, ca);
-  const codex = installCodexConfig(paths);
-  const antigravity = installAntigravityConfig(paths);
-  const shims = installShims(paths, proxyUrl, ca);
-  const shellProfiles = installShellAutoStart(paths);
-  const vscodeExtension = installVscodeExtension(paths);
+  const agentSet = new Set(nextProfile.agents);
+  const claude = agentSet.has('claude')
+    ? installClaudeConfig(paths, proxyUrl, ca)
+    : { file: paths.claudeSettings, skipped: true, removed: uninstallClaudeConfig(paths) };
+  const codex = agentSet.has('codex')
+    ? installCodexConfig(paths)
+    : { file: paths.codexHooks, skipped: true, removed: uninstallCodexConfig(paths) };
+  const antigravity = agentSet.has('antigravity')
+    ? installAntigravityConfig(paths)
+    : { file: paths.antigravityHooks, skipped: true, removed: uninstallAntigravityConfig(paths) };
+
+  const shimCommands = ['claude', 'codex'].filter((c) => agentSet.has(c));
+  const shims = installShims(paths, proxyUrl, ca, shimCommands);
+
+  let shellProfiles = [];
+  if (nextProfile.shellProfile) {
+    shellProfiles = installShellAutoStart(paths);
+  } else {
+    uninstallShellAutoStart(paths);
+  }
+
+  const ideResult = installIdeExtensions(paths, nextProfile.ides);
+  nextProfile.installedNativeIdes = ideResult.installedNames;
+  state.prefs.installProfile = nextProfile;
+  state = savePolicy(state);
+
+  const widgetDockFile = syncWidgetDockConfig(paths, nextProfile);
 
   let userEnv = { applied: false };
-  if (setUserEnv) {
-    userEnv = applyWindowsUserEnv(paths, proxyUrl, ca);
+  const shouldApplyUserEnv = setUserEnv || typeof addPath === 'boolean' || typeof setProxyEnv === 'boolean' || preserveProfile;
+  if (shouldApplyUserEnv && (setUserEnv || preserveProfile || typeof addPath === 'boolean' || typeof setProxyEnv === 'boolean')) {
+    if (setUserEnv || typeof addPath === 'boolean' || typeof setProxyEnv === 'boolean' || (preserveProfile && (nextProfile.addPath || nextProfile.setProxyEnv))) {
+      userEnv = applyWindowsUserEnv(paths, proxyUrl, ca, {
+        addPath: nextProfile.addPath,
+        setProxyEnv: nextProfile.setProxyEnv,
+      });
+    }
   }
-  let loginAutoStart = false;
-  if (autostart) {
-    loginAutoStart = installLoginAutoStart(paths);
+
+  let loginAutoStart = nextProfile.autostart;
+  if (typeof autostart === 'boolean' || preserveProfile) {
+    if (process.env.PII_GUARD_SKIP_SYS_ENV !== '1') {
+      if (nextProfile.autostart) {
+        loginAutoStart = installLoginAutoStart(paths);
+      } else {
+        uninstallLoginAutoStart();
+        loginAutoStart = false;
+      }
+    }
   }
 
   return {
     proxyUrl,
     mode: state.prefs.mode,
+    action: state.prefs.action,
+    profile: nextProfile,
     ca,
     claude,
     codex,
     antigravity,
     shims,
     shellProfiles,
-    vscodeExtension,
+    vscodeExtension: ideResult.installed.vscode?.[0] || null,
+    ideExtensions: ideResult.installed,
+    installedNativeIdes: ideResult.installedNames,
+    widgetDockFile,
     loginAutoStart,
     userEnv,
     runningOrchestrators: detectRunningOrchestrators(),
   };
 }
 
+function stopWidgetProcess(paths) {
+  if (process.platform !== 'win32' || process.env.PII_GUARD_SKIP_SYS_ENV === '1') return false;
+  let stopped = false;
+  const pidFile = path.join(paths.dataDir, 'widget.pid');
+  if (fs.existsSync(pidFile)) {
+    try {
+      const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+      if (pid > 0) {
+        process.kill(pid);
+        stopped = true;
+      }
+    } catch {}
+  }
+  try {
+    spawnSync('powershell', [
+      '-NoProfile',
+      '-Command',
+      "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { $_.CommandLine -like '*pii-guard-widget.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
+    ], { stdio: 'ignore', timeout: 5000 });
+  } catch {}
+  return stopped;
+}
+
 export function uninstallAll({ keepPolicy = false, removeUserEnv = false } = {}) {
   const paths = getPaths();
+  const runningApps = detectRunningParentApps();
+  stopWidgetProcess(paths);
   const claude = uninstallClaudeConfig(paths);
   const codex = uninstallCodexConfig(paths);
   const antigravity = uninstallAntigravityConfig(paths);
   const shims = uninstallShims(paths);
   const shellProfiles = uninstallShellAutoStart(paths);
-  const vscodeExtension = uninstallVscodeExtension(paths);
-  const loginAutoStart = removeUserEnv ? uninstallLoginAutoStart() : false;
-  if (removeUserEnv) removeWindowsUserEnv(paths);
+  const ideExtensions = uninstallIdeExtensions(paths, VALID_IDES);
+  const vscodeExtension = ideExtensions.includes('vscode');
+  const loginAutoStart = removeUserEnv && process.env.PII_GUARD_SKIP_SYS_ENV !== '1' ? uninstallLoginAutoStart() : false;
+  const userEnv = removeUserEnv ? removeWindowsUserEnv(paths) : { removed: false, skippedBecauseFlag: true };
 
   if (fs.existsSync(paths.certDir)) {
     fs.rmSync(paths.certDir, { recursive: true, force: true });
@@ -586,7 +1037,18 @@ export function uninstallAll({ keepPolicy = false, removeUserEnv = false } = {})
   if (!keepPolicy && fs.existsSync(paths.dataDir)) {
     fs.rmSync(paths.dataDir, { recursive: true, force: true });
   }
-  return { claude, codex, antigravity, shims, shellProfiles, vscodeExtension, loginAutoStart };
+  return {
+    claude,
+    codex,
+    antigravity,
+    shims,
+    shellProfiles,
+    vscodeExtension,
+    ideExtensions,
+    loginAutoStart,
+    userEnv,
+    runningApps,
+  };
 }
 
 /**
@@ -614,9 +1076,49 @@ export function detectRunningOrchestrators() {
   return found;
 }
 
+/**
+ * 제거·환경변수 변경 시 이전 환경변수를 계속 상속하고 있을 수 있는 실행 중인 부모 앱 감지.
+ * 기존 작업은 절대 강제 종료하지 않고, 재시작 안내 대상만 수집한다.
+ */
+export function detectRunningParentApps() {
+  const targets = [
+    { match: 'herdr-app', label: 'Herdr 앱 (herdr-app)' },
+    { match: 'herdr-core', label: 'Herdr 백그라운드 코어 (herdr-core)' },
+    { match: 'orca', label: 'Orca' },
+    { match: 'paseo', label: 'Paseo' },
+    { match: 'code.exe', label: 'VS Code' },
+    { match: 'antigravity', label: 'Antigravity IDE' },
+    { match: 'cursor.exe', label: 'Cursor' },
+    { match: 'windsurf', label: 'Windsurf' },
+    { match: 'claude.exe', label: 'Claude Desktop' },
+    { match: 'codex', label: 'Codex 앱 / 데몬' },
+    { match: 'case-assistant', label: '사례관리 비서실' },
+    { match: 'windowsterminal', label: 'Windows 터미널' },
+  ];
+  const found = [];
+  try {
+    if (process.platform === 'win32') {
+      const res = spawnSync('tasklist', ['/FO', 'CSV', '/NH'], { encoding: 'utf8', timeout: 5000 });
+      const text = (res.stdout || '').toLowerCase();
+      for (const t of targets) {
+        if (text.includes(t.match)) found.push(t.label);
+      }
+    } else {
+      const res = spawnSync('ps', ['-A', '-o', 'comm='], { encoding: 'utf8', timeout: 5000 });
+      const text = (res.stdout || '').toLowerCase();
+      for (const t of targets) {
+        if (text.includes(t.match.replace(/\.exe$/, ''))) found.push(t.label);
+      }
+    }
+  } catch {}
+  return [...new Set(found)];
+}
+
 export async function runDoctor(daemonStatus) {
   const paths = getPaths();
   const state = loadPolicy();
+  const profile = normalizeInstallProfile(state.prefs.installProfile, DEFAULT_INSTALL_PROFILE);
+  const agentSet = new Set(profile.agents);
 
   const claudeData = readJsonSafe(paths.claudeSettings, {});
   const codexData = readJsonSafe(paths.codexHooks, {});
@@ -640,28 +1142,39 @@ export async function runDoctor(daemonStatus) {
     },
     {
       name: 'Claude Code 훅·프록시 설정',
-      ok: Array.isArray(claudeData.hooks?.UserPromptSubmit) && claudeData.hooks.UserPromptSubmit.some(isOurHookEntry),
-      detail: paths.claudeSettings,
+      ok: !agentSet.has('claude') || (Array.isArray(claudeData.hooks?.UserPromptSubmit) && claudeData.hooks.UserPromptSubmit.some(isOurHookEntry)),
+      detail: agentSet.has('claude') ? paths.claudeSettings : '선택 안 함 (맞춤 설정에서 제외)',
     },
     {
       name: 'Codex 훅 설정',
-      ok: Array.isArray(codexData.hooks?.UserPromptSubmit) && codexData.hooks.UserPromptSubmit.some(isOurHookEntry),
-      detail: paths.codexHooks,
+      ok: !agentSet.has('codex') || (Array.isArray(codexData.hooks?.UserPromptSubmit) && codexData.hooks.UserPromptSubmit.some(isOurHookEntry)),
+      detail: agentSet.has('codex') ? paths.codexHooks : '선택 안 함 (맞춤 설정에서 제외)',
     },
     {
       name: 'Antigravity 훅 설정',
-      ok: Boolean(agyData[HOOK_MARKER]?.enabled),
-      detail: paths.antigravityHooks,
+      ok: !agentSet.has('antigravity') || Boolean(agyData[HOOK_MARKER]?.enabled),
+      detail: agentSet.has('antigravity') ? paths.antigravityHooks : '선택 안 함 (맞춤 설정에서 제외)',
     },
     {
       name: 'PATH Shim 래퍼 (Herdr·Orca·Paseo 대응)',
       ok: fs.existsSync(paths.shimsDir),
       detail: paths.shimsDir,
     },
+    {
+      name: 'IDE 네이티브 하단 상태바 확장',
+      ok: true,
+      detail: profile.installedNativeIdes.length ? profile.installedNativeIdes.join(', ') : '설치된 대상 없음',
+    },
+    {
+      name: '하단 도킹 위젯 스타일',
+      ok: true,
+      detail: `${profile.widgetStyle} (${profile.dockCorner}) · 대상: ${profile.dockApps.join(', ') || '없음'}`,
+    },
   ];
 
   return {
     mode: state.prefs.mode,
+    profile,
     checks,
     runningOrchestrators: detectRunningOrchestrators(),
   };

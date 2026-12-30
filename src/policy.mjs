@@ -6,6 +6,48 @@ import path from 'node:path';
 import { getPaths } from './paths.mjs';
 import { loadEngine } from './engine.mjs';
 
+export const VALID_AGENTS = ['claude', 'codex', 'antigravity'];
+export const VALID_IDES = ['vscode', 'antigravity', 'cursor', 'windsurf'];
+export const VALID_DOCK_APPS = ['herdr', 'orca', 'paseo', 'claude', 'codex', 'terminal'];
+export const VALID_WIDGET_STYLES = ['statusbar', 'card', 'tray'];
+export const VALID_DOCK_CORNERS = ['BottomRight', 'BottomLeft', 'TopRight'];
+
+export const DEFAULT_INSTALL_PROFILE = {
+  agents: [...VALID_AGENTS],
+  ides: [...VALID_IDES],
+  dockApps: [...VALID_DOCK_APPS],
+  addPath: true,
+  setProxyEnv: true,
+  shellProfile: true,
+  autostart: false,
+  widgetStyle: 'statusbar', // 'statusbar'(창 하단 밀착 VS Code 스타일) | 'card'(둥근 카드) | 'tray'(트레이 전용)
+  dockCorner: 'BottomRight', // 'BottomRight' | 'BottomLeft' | 'TopRight'
+  hideOnNativeIde: true,
+  installedNativeIdes: [],
+};
+
+export function normalizeInstallProfile(input = {}, fallback = DEFAULT_INSTALL_PROFILE) {
+  const base = { ...DEFAULT_INSTALL_PROFILE, ...(fallback || {}) };
+  const raw = input && typeof input === 'object' ? input : {};
+  const filterList = (val, valid, def) => {
+    if (!Array.isArray(val)) return [...def];
+    return [...new Set(val.map((x) => String(x || '').trim().toLowerCase()).filter((x) => valid.includes(x)))];
+  };
+  return {
+    agents: filterList(raw.agents, VALID_AGENTS, base.agents),
+    ides: filterList(raw.ides, VALID_IDES, base.ides),
+    dockApps: filterList(raw.dockApps, VALID_DOCK_APPS, base.dockApps),
+    addPath: typeof raw.addPath === 'boolean' ? raw.addPath : Boolean(base.addPath),
+    setProxyEnv: typeof raw.setProxyEnv === 'boolean' ? raw.setProxyEnv : Boolean(base.setProxyEnv),
+    shellProfile: typeof raw.shellProfile === 'boolean' ? raw.shellProfile : Boolean(base.shellProfile),
+    autostart: typeof raw.autostart === 'boolean' ? raw.autostart : Boolean(base.autostart),
+    widgetStyle: VALID_WIDGET_STYLES.includes(raw.widgetStyle) ? raw.widgetStyle : base.widgetStyle,
+    dockCorner: VALID_DOCK_CORNERS.includes(raw.dockCorner) ? raw.dockCorner : base.dockCorner,
+    hideOnNativeIde: typeof raw.hideOnNativeIde === 'boolean' ? raw.hideOnNativeIde : Boolean(base.hideOnNativeIde),
+    installedNativeIdes: filterList(raw.installedNativeIdes, VALID_IDES, base.installedNativeIdes || []),
+  };
+}
+
 export const DEFAULT_PREFS = {
   enabled: true, // pii-guard on / off 토글 (false면 에이전트 재시작 없이 즉시 일시 중지)
   action: 'mask', // 'mask'(개인정보 가림 후 전송) | 'block'(전송 차단)
@@ -20,6 +62,7 @@ export const DEFAULT_PREFS = {
   updateRepo: 'kijung4290/pii-agent-guard',
   proxyPort: 18765,
   inspectHosts: ['api.anthropic.com', 'api.openai.com', 'chatgpt.com'],
+  installProfile: { ...DEFAULT_INSTALL_PROFILE },
 };
 
 function ensureDir(filePath) {
@@ -79,7 +122,11 @@ export function loadPolicy() {
   }
 
   const raw = JSON.parse(fs.readFileSync(policyFile, 'utf8'));
-  const prefs = { ...DEFAULT_PREFS, ...(raw.prefs || {}) };
+  const prefs = {
+    ...DEFAULT_PREFS,
+    ...(raw.prefs || {}),
+    installProfile: normalizeInstallProfile(raw.prefs?.installProfile, DEFAULT_INSTALL_PROFILE),
+  };
   let alwaysBlock = [];
   if (raw.alwaysBlockBox) {
     alwaysBlock = decryptList(raw.alwaysBlockBox, key);
@@ -102,7 +149,11 @@ export function savePolicy(state) {
   const key = getOrCreateVaultKey(vaultKeyFile);
   const raw = {
     version: 1,
-    prefs: { ...DEFAULT_PREFS, ...(state.prefs || {}) },
+    prefs: {
+      ...DEFAULT_PREFS,
+      ...(state.prefs || {}),
+      installProfile: normalizeInstallProfile(state.prefs?.installProfile, DEFAULT_INSTALL_PROFILE),
+    },
     exceptionSecret: state.exceptionSecret || crypto.randomBytes(32).toString('base64'),
     exceptions: [...new Set(state.exceptions || [])],
     alwaysBlockBox: encryptList([...new Set((state.alwaysBlock || []).filter((w) => w && w.trim().length >= 2))], key),
@@ -134,6 +185,12 @@ export function setMode(mode) {
   state.prefs.mode = mode;
   state.prefs.sensitiveAlone = mode !== 'normal';
   state.prefs.blockUnreadableFiles = mode === 'strict';
+  return savePolicy(state);
+}
+
+export function updateInstallProfile(partial) {
+  const state = loadPolicy();
+  state.prefs.installProfile = normalizeInstallProfile(partial, state.prefs.installProfile);
   return savePolicy(state);
 }
 
