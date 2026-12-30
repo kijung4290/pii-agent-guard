@@ -2,6 +2,7 @@
 // PII Agent Guard CLI 진입점
 import fs from 'node:fs';
 import path from 'node:path';
+import readline from 'node:readline/promises';
 import { runHookCli } from '../src/hook.mjs';
 import { scanFile } from '../src/engine.mjs';
 import {
@@ -115,6 +116,72 @@ function printStartupBanner(st, policy) {
   console.log('');
 }
 
+async function runInteractiveCliSetup() {
+  const paths = getPaths();
+  const detected = detectInstalledEnvironment(paths);
+  const current = loadPolicy();
+  const prof = current.prefs.installProfile || {};
+
+  console.log('\n================================================================');
+  console.log(`  PII Agent Guard v${APP_VERSION} — 환경 맞춤 설정 마법사 (${process.platform})`);
+  console.log('================================================================');
+  console.log('엔터를 누르면 괄호 안 기본값(현재 PC 자동 감지)이 적용됩니다.\n');
+
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const askList = async (label, defList, validHint) => {
+      const defStr = defList.length ? defList.join(',') : 'none';
+      const ans = (await rl.question(`${label} [${defStr}] (${validHint}, 미사용=none): `)).trim();
+      const raw = ans || defStr;
+      if (raw.toLowerCase() === 'none' || raw === '-') return [];
+      return raw.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+    };
+    const askYesNo = async (label, defBool) => {
+      const hint = defBool ? 'Y/n' : 'y/N';
+      const ans = (await rl.question(`${label} [${hint}]: `)).trim().toLowerCase();
+      if (!ans) return defBool;
+      return ans === 'y' || ans === 'yes' || ans === '1';
+    };
+
+    const agents = await askList('1. 보호할 AI 에이전트', detected.agents, 'claude,codex,antigravity');
+    const ides = await askList('2. 네이티브 하단 상태바 설치할 IDE', detected.ides, 'vscode,antigravity,cursor,windsurf');
+    const addPath = await askYesNo('3. PATH에 pii-guard 및 에이전트 래퍼(Shim) 등록할까요?', true);
+    const setProxyEnv = await askYesNo('4. 전역 프록시·CA 환경변수(HTTPS_PROXY 등)를 등록할까요? (Claude만 쓰면 n 가능)', agents.includes('codex') || detected.dockApps.includes('herdr') || detected.dockApps.includes('orca'));
+    const shellProfile = await askYesNo('5. 터미널 시작 시 상태 배너 및 자동 확인을 켤까요?', true);
+    const autostart = await askYesNo('6. 로그인 시 백그라운드 개인정보 필터를 자동 시작할까요?', true);
+    const modeAns = (await rl.question(`7. 기본 보호 모드 [${current.prefs.mode || 'welfare'}] (welfare / strict / normal): `)).trim().toLowerCase();
+    const mode = ['welfare', 'strict', 'normal'].includes(modeAns) ? modeAns : (current.prefs.mode || 'welfare');
+    const actAns = (await rl.question(`8. 기본 처리 방식 [${current.prefs.action || 'mask'}] (mask=가림전송 / block=전송차단): `)).trim().toLowerCase();
+    const action = ['mask', 'block'].includes(actAns) ? actAns : (current.prefs.action || 'mask');
+
+    const res = initAll({
+      mode,
+      action,
+      agents,
+      ides,
+      dockApps: detected.dockApps,
+      widgetStyle: prof.widgetStyle || 'statusbar',
+      setUserEnv: true,
+      addPath,
+      setProxyEnv,
+      shellProfile,
+      autostart,
+    });
+    const st = await startDaemon();
+    console.log('\n[적용 완료] 선택한 환경에 맞춰 설정을 완료했습니다.');
+    console.log(`  - 보호 모드 / 방식: ${res.mode} / ${res.action === 'mask' ? '가림전송' : '전송차단'}`);
+    console.log(`  - 프록시 상태: ${st.proxyUrl} (PID ${st.pid})`);
+    console.log(`  - 에이전트: ${res.profile.agents.join(', ') || '없음'}`);
+    console.log(`  - IDE 네이티브 하단 바: ${res.installedNativeIdes.join(', ') || '없음'}`);
+    if (res.shellProfiles?.length) {
+      console.log(`  - 셸 프로필 반영: ${res.shellProfiles.join(', ')}`);
+      console.log('  - 새 터미널을 열거나 `source ~/.zshrc` (또는 `source ~/.bashrc`)를 실행해 반영하세요.');
+    }
+  } finally {
+    rl.close();
+  }
+}
+
 async function main() {
   cleanupOldBinary();
   switch (cmd) {
@@ -177,8 +244,12 @@ async function main() {
     }
 
     case 'setup': {
-      const res = launchWidget({ openSetup: true });
-      console.log(`[환경 맞춤 설정] 사용 환경 · 환경변수 · 상태바 설정 창을 열었습니다 (${res.script}).`);
+      if (process.platform === 'win32' && !hasFlag('--cli')) {
+        const res = launchWidget({ openSetup: true });
+        console.log(`[환경 맞춤 설정] 사용 환경 · 환경변수 · 상태바 설정 창을 열었습니다 (${res.script}).`);
+        return;
+      }
+      await runInteractiveCliSetup();
       return;
     }
 
@@ -230,7 +301,11 @@ async function main() {
       console.log(`  - 네이티브 하단 상태바 확장 설치: ${res.installedNativeIdes.length ? res.installedNativeIdes.join(', ') + ' (해당 IDE 재시작/새로고침 후 표시)' : '없음'}`);
       console.log(`  - 하단 상태바 위젯: ${res.profile.widgetStyle} (${res.profile.dockCorner}) · 도킹 앱: ${res.profile.dockApps.join(', ') || '없음'}`);
       if (res.userEnv.applied) {
-        console.log(`  - Windows 사용자 환경변수: PATH=${res.userEnv.addPath ? '등록' : '미등록'}, 전역 프록시·CA=${res.userEnv.setProxyEnv ? '등록' : '미등록'}`);
+        if (process.platform === 'win32') {
+          console.log(`  - Windows 사용자 환경변수: PATH=${res.userEnv.addPath ? '등록' : '미등록'}, 전역 프록시·CA=${res.userEnv.setProxyEnv ? '등록' : '미등록'}`);
+        } else {
+          console.log(`  - 셸 프로필 환경변수(${(res.userEnv.files || []).join(', ')}): PATH=${res.userEnv.addPath ? '등록' : '미등록'}, 전역 프록시·CA=${res.userEnv.setProxyEnv ? '등록' : '미등록'}`);
+        }
       } else {
         console.log('\n[Herdr · Orca · Paseo · Codex 전역 적용 안내]');
         console.log('  `pii-guard init --set-user-env` 또는 `pii-guard setup`에서 환경변수 등록을 켤 수 있습니다.');
@@ -269,8 +344,14 @@ async function main() {
     }
 
     case 'widget': {
+      if (process.platform !== 'win32') {
+        console.log('[안내] 창 도킹 GUI 위젯은 현재 Windows 전용입니다.');
+        console.log('  - VS Code · Antigravity IDE · Cursor · Windsurf: IDE 하단 상태바에 네이티브 버튼이 자동 표시됩니다.');
+        console.log('  - Herdr · Orca · 터미널: `pii-guard bar` 명령으로 내장 토글 바를 사용하세요.');
+        return;
+      }
       const res = launchWidget();
-      console.log(`[위젯 실행] 화면 오른쪽 아래 플로팅 토글 위젯을 띄웠습니다 (${res.script}).`);
+      console.log(`[위젯 실행] 창 하단 밀착 상태바 위젯을 띄웠습니다 (${res.script}).`);
       return;
     }
 

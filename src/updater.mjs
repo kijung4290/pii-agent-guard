@@ -77,6 +77,13 @@ export function cleanupOldBinary() {
   }
 }
 
+export function getPlatformAssetName(platform = process.platform, arch = process.arch) {
+  if (platform === 'win32') return 'pii-guard.exe';
+  if (platform === 'darwin') return arch === 'arm64' ? 'pii-guard-darwin-arm64' : 'pii-guard-darwin-x64';
+  if (platform === 'linux') return arch === 'arm64' ? 'pii-guard-linux-arm64' : 'pii-guard-linux-x64';
+  return `pii-guard-${platform}-${arch}`;
+}
+
 export async function checkForUpdate(options = {}) {
   const policy = loadPolicy();
   const repo = options.repo || policy.prefs.updateRepo || DEFAULT_GITHUB_REPO;
@@ -100,7 +107,9 @@ export async function checkForUpdate(options = {}) {
   const release = JSON.parse(res.body.toString('utf8'));
   const latestVersion = normalizeVersion(release.tag_name || release.name || APP_VERSION);
   const assets = Array.isArray(release.assets) ? release.assets : [];
-  const exeAsset = assets.find((a) => /^pii-guard\.exe$/i.test(a.name));
+  const wantAsset = options.assetName || getPlatformAssetName();
+  const exeAsset = assets.find((a) => a.name.toLowerCase() === wantAsset.toLowerCase())
+    || (process.platform === 'win32' ? assets.find((a) => /^pii-guard\.exe$/i.test(a.name)) : null);
   const checksumAsset = assets.find((a) => /^SHA256SUMS\.txt$/i.test(a.name));
   const setupAsset = assets.find((a) => /PII-Agent-Guard-Setup.*\.exe$/i.test(a.name));
 
@@ -148,7 +157,8 @@ export async function applyUpdate(options = {}) {
     };
   }
   if (!info.exeAsset) {
-    throw new Error('최신 릴리스에 pii-guard.exe 애셋이 없습니다.');
+    const want = options.assetName || getPlatformAssetName();
+    throw new Error(`최신 릴리스에 현재 OS용 바이너리(${want})가 없습니다.`);
   }
 
   // 1) 바이너리 다운로드
@@ -193,6 +203,9 @@ export async function applyUpdate(options = {}) {
   }
   try {
     fs.copyFileSync(tmpFile, targetExe);
+    if (process.platform !== 'win32') {
+      try { fs.chmodSync(targetExe, 0o755); } catch {}
+    }
     fs.unlinkSync(tmpFile);
   } catch (err) {
     // 교체 실패 시 원본 즉시 롤백

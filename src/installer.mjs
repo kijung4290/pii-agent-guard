@@ -267,6 +267,9 @@ export function detectInstalledEnvironment(paths = getPaths()) {
   if (
     fs.existsSync(path.join(home, '.claude'))
     || fs.existsSync(path.join(appData, 'Claude'))
+    || fs.existsSync(path.join(home, 'Library', 'Application Support', 'Claude'))
+    || fs.existsSync(path.join(home, '.config', 'Claude'))
+    || fs.existsSync('/Applications/Claude.app')
     || hasCommandInPath('claude')
   ) agents.push('claude');
 
@@ -280,26 +283,40 @@ export function detectInstalledEnvironment(paths = getPaths()) {
     || fs.existsSync(path.join(home, '.antigravity'))
     || fs.existsSync(path.join(home, '.antigravity-ide'))
     || fs.existsSync(path.join(localApp, 'Programs', 'antigravity'))
+    || fs.existsSync('/Applications/Antigravity.app')
   ) agents.push('antigravity');
 
   const ideRoots = getIdeExtensionRoots(home);
   const ides = [];
-  if (ideRoots.vscode.some((d) => fs.existsSync(d)) || fs.existsSync(path.join(localApp, 'Programs', 'Microsoft VS Code'))) {
+  if (
+    ideRoots.vscode.some((d) => fs.existsSync(d))
+    || fs.existsSync(path.join(localApp, 'Programs', 'Microsoft VS Code'))
+    || fs.existsSync('/Applications/Visual Studio Code.app')
+    || fs.existsSync(path.join(home, '.config', 'Code'))
+  ) {
     ides.push('vscode');
   }
-  if (ideRoots.antigravity.some((d) => fs.existsSync(d)) || fs.existsSync(path.join(localApp, 'Programs', 'antigravity'))) {
+  if (
+    ideRoots.antigravity.some((d) => fs.existsSync(d))
+    || fs.existsSync(path.join(localApp, 'Programs', 'antigravity'))
+    || fs.existsSync('/Applications/Antigravity.app')
+  ) {
     ides.push('antigravity');
   }
   if (
     ideRoots.cursor.some((d) => fs.existsSync(d))
     || fs.existsSync(path.join(home, '.cursor'))
     || fs.existsSync(path.join(localApp, 'Programs', 'cursor'))
+    || fs.existsSync('/Applications/Cursor.app')
+    || fs.existsSync(path.join(home, '.config', 'Cursor'))
   ) {
     ides.push('cursor');
   }
   if (
     ideRoots.windsurf.some((d) => fs.existsSync(d))
     || fs.existsSync(path.join(appData, 'Windsurf'))
+    || fs.existsSync('/Applications/Windsurf.app')
+    || fs.existsSync(path.join(home, '.config', 'Windsurf'))
   ) {
     ides.push('windsurf');
   }
@@ -310,6 +327,7 @@ export function detectInstalledEnvironment(paths = getPaths()) {
     || fs.existsSync(path.join(home, '.herdr'))
     || fs.existsSync(path.join(localApp, 'Programs', 'herdr-app'))
     || fs.existsSync(path.join(localApp, 'herdr-core'))
+    || fs.existsSync('/Applications/Herdr.app')
   ) dockApps.push('herdr');
 
   if (
@@ -317,6 +335,7 @@ export function detectInstalledEnvironment(paths = getPaths()) {
     || fs.existsSync(path.join(home, '.orca'))
     || fs.existsSync(path.join(appData, 'orca'))
     || fs.existsSync(path.join(localApp, 'Orca'))
+    || fs.existsSync('/Applications/Orca.app')
   ) dockApps.push('orca');
 
   if (
@@ -325,15 +344,18 @@ export function detectInstalledEnvironment(paths = getPaths()) {
     || fs.existsSync(path.join(appData, 'paseo'))
   ) dockApps.push('paseo');
 
-  if (fs.existsSync(path.join(appData, 'Claude')) || fs.existsSync(path.join(localApp, 'Claude'))) {
+  if (
+    fs.existsSync(path.join(appData, 'Claude'))
+    || fs.existsSync(path.join(localApp, 'Claude'))
+    || fs.existsSync(path.join(home, 'Library', 'Application Support', 'Claude'))
+    || fs.existsSync('/Applications/Claude.app')
+  ) {
     dockApps.push('claude');
   }
   if (fs.existsSync(path.join(home, '.codex', 'packages', 'app-server-daemon'))) {
     dockApps.push('codex');
   }
-  if (process.platform === 'win32') {
-    dockApps.push('terminal');
-  }
+  dockApps.push('terminal');
 
   return {
     agents: agents.length ? agents : [...VALID_AGENTS],
@@ -405,6 +427,7 @@ export function installShims(paths, proxyUrl, ca, commands = ['claude', 'codex']
         `export NO_PROXY="${NO_PROXY_VALUE}"`,
         `export NODE_EXTRA_CA_CERTS="${ca.caCertFile}"`,
         `export SSL_CERT_FILE="${ca.caBundleFile}"`,
+        `export CODEX_CA_CERTIFICATE="${ca.caBundleFile}"`,
         `CLEAN_PATH=$(printf '%s' "$PATH" | tr ':' '\\n' | grep -Fvx "${paths.shimsDir}" | paste -sd ':' -)`,
         `REAL_BIN=$(PATH="$CLEAN_PATH" command -v ${name})`,
         `if [ -z "$REAL_BIN" ]; then echo "[PII Agent Guard] 원본 ${name} 실행 파일을 찾을 수 없습니다." >&2; exit 127; fi`,
@@ -683,8 +706,100 @@ export function installShellAutoStart(paths) {
   return updated;
 }
 
+function getUnixShellProfilePaths(userHome, platform = process.platform) {
+  const candidates = [
+    path.join(userHome, '.zshrc'),
+    path.join(userHome, '.bashrc'),
+    path.join(userHome, '.profile'),
+  ];
+  const targets = candidates.filter((p) => fs.existsSync(p));
+  if (!targets.length) {
+    targets.push(platform === 'darwin' ? path.join(userHome, '.zshrc') : path.join(userHome, '.bashrc'));
+  }
+  return [...new Set(targets)];
+}
+
+/**
+ * macOS / Linux 셸 프로필(~/.zshrc, ~/.bashrc, ~/.profile)에 선택한 옵션(PATH, 프록시/CA 환경변수, 대화형 배너)만
+ * 마커 블록(# >>> pii-agent-guard >>>)으로 안전하게 기록한다. 제거 시 블록 전체를 깔끔히 복원한다.
+ */
+export function installUnixShellEnv(paths, proxyUrl, ca, { addPath = true, setProxyEnv = true, shellProfile = true } = {}, platform = process.platform) {
+  if (!addPath && !setProxyEnv && !shellProfile) {
+    uninstallUnixShellEnv(paths);
+    return [];
+  }
+  const invoke = getSelfInvoke(paths, PACKAGE_ROOT);
+  const runCmd = invoke.prefixArgs.length
+    ? `"${invoke.bin}" "${invoke.prefixArgs[0]}" ensure`
+    : `"${invoke.bin}" ensure`;
+
+  const lines = [PROFILE_START];
+  if (addPath) {
+    lines.push(`__pii_shims="${paths.shimsDir}"`);
+    lines.push('if [ -d "$__pii_shims" ]; then');
+    lines.push('  case ":$PATH:" in *":$__pii_shims:"*) ;; *) export PATH="$__pii_shims:$PATH" ;; esac');
+    lines.push('fi');
+    lines.push('if [ -d "$HOME/.local/bin" ]; then');
+    lines.push('  case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac');
+    lines.push('fi');
+  }
+  if (setProxyEnv) {
+    lines.push(`if [ -f "${ca.caCertFile}" ]; then`);
+    lines.push(`  export HTTPS_PROXY="${proxyUrl}"`);
+    lines.push(`  export HTTP_PROXY="${proxyUrl}"`);
+    lines.push(`  export NO_PROXY="${NO_PROXY_VALUE}"`);
+    lines.push(`  export NODE_EXTRA_CA_CERTS="${ca.caCertFile}"`);
+    lines.push(`  export SSL_CERT_FILE="${ca.caBundleFile}"`);
+    lines.push(`  export CODEX_CA_CERTIFICATE="${ca.caBundleFile}"`);
+    lines.push('fi');
+  }
+  if (shellProfile) {
+    lines.push('case "$-" in');
+    lines.push('  *i*)');
+    lines.push(`    if [ -x "${invoke.bin}" ] && [ -d "${paths.shimsDir}" ]; then`);
+    lines.push(`      ${runCmd}`);
+    lines.push('    fi');
+    lines.push('    ;;');
+    lines.push('esac');
+  }
+  lines.push(PROFILE_END);
+  const block = lines.join('\n');
+
+  const updated = [];
+  for (const prof of getUnixShellProfilePaths(paths.userHome, platform)) {
+    fs.mkdirSync(path.dirname(prof), { recursive: true });
+    const prev = fs.existsSync(prof) ? fs.readFileSync(prof, 'utf8') : '';
+    const cleaned = stripProfileBlock(prev).trimEnd();
+    const next = cleaned ? `${cleaned}\n\n${block}\n` : `${block}\n`;
+    fs.writeFileSync(prof, next, 'utf8');
+    updated.push(prof);
+  }
+  return updated;
+}
+
+export function uninstallUnixShellEnv(paths) {
+  const candidates = [
+    path.join(paths.userHome, '.zshrc'),
+    path.join(paths.userHome, '.bashrc'),
+    path.join(paths.userHome, '.profile'),
+    path.join(paths.userHome, '.bash_profile'),
+  ];
+  const removed = [];
+  for (const prof of candidates) {
+    if (!fs.existsSync(prof)) continue;
+    const prev = fs.readFileSync(prof, 'utf8');
+    if (!prev.includes(PROFILE_START)) continue;
+    const cleaned = stripProfileBlock(prev).trimEnd();
+    fs.writeFileSync(prof, cleaned ? `${cleaned}\n` : '', 'utf8');
+    removed.push(prof);
+  }
+  return removed;
+}
+
 export function uninstallShellAutoStart(paths) {
-  if (process.platform !== 'win32') return [];
+  if (process.platform !== 'win32') {
+    return uninstallUnixShellEnv(paths);
+  }
   const removed = [];
   for (const prof of getPowerShellProfilePaths(paths.userHome)) {
     if (!fs.existsSync(prof)) continue;
@@ -697,26 +812,108 @@ export function uninstallShellAutoStart(paths) {
   return removed;
 }
 
-export function installLoginAutoStart(paths) {
-  if (process.platform !== 'win32') return false;
-  const invoke = getSelfInvoke(paths, PACKAGE_ROOT);
-  const cmd = invoke.prefixArgs.length
-    ? `"${invoke.bin}" "${invoke.prefixArgs[0]}" ensure --quiet`
-    : `"${invoke.bin}" ensure --quiet`;
-  const ps = `Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'PIIAgentGuard' -Value '${cmd.replace(/'/g, "''")}'`;
-  execFileSync('powershell', ['-NoProfile', '-Command', ps], { stdio: 'ignore' });
-  return true;
+function getMacLaunchAgentPath(userHome) {
+  return path.join(userHome, 'Library', 'LaunchAgents', 'com.pii-agent-guard.daemon.plist');
 }
 
-export function uninstallLoginAutoStart() {
-  if (process.platform !== 'win32') return false;
-  try {
-    const ps = "Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'PIIAgentGuard' -ErrorAction SilentlyContinue";
+function getLinuxAutostartPath(userHome) {
+  return path.join(userHome, '.config', 'autostart', 'pii-agent-guard.desktop');
+}
+
+function xmlEscape(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+export function installLoginAutoStart(paths, platform = process.platform) {
+  const invoke = getSelfInvoke(paths, PACKAGE_ROOT);
+  if (platform === 'win32') {
+    const cmd = invoke.prefixArgs.length
+      ? `"${invoke.bin}" "${invoke.prefixArgs[0]}" ensure --quiet`
+      : `"${invoke.bin}" ensure --quiet`;
+    const ps = `Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'PIIAgentGuard' -Value '${cmd.replace(/'/g, "''")}'`;
     execFileSync('powershell', ['-NoProfile', '-Command', ps], { stdio: 'ignore' });
     return true;
-  } catch {
+  }
+
+  if (platform === 'darwin') {
+    const plistPath = getMacLaunchAgentPath(paths.userHome);
+    const progArgs = [invoke.bin, ...invoke.prefixArgs, 'ensure', '--quiet'];
+    const plist = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+      '<plist version="1.0">',
+      '<dict>',
+      '  <key>Label</key><string>com.pii-agent-guard.daemon</string>',
+      '  <key>ProgramArguments</key>',
+      '  <array>',
+      ...progArgs.map((a) => `    <string>${xmlEscape(a)}</string>`),
+      '  </array>',
+      '  <key>RunAtLoad</key><true/>',
+      '</dict>',
+      '</plist>',
+      '',
+    ].join('\n');
+    ensureDir(plistPath);
+    fs.writeFileSync(plistPath, plist, 'utf8');
+    if (process.platform === 'darwin' && process.env.PII_GUARD_SKIP_SYS_ENV !== '1') {
+      try { spawnSync('launchctl', ['unload', plistPath], { stdio: 'ignore', timeout: 3000 }); } catch {}
+      try { spawnSync('launchctl', ['load', plistPath], { stdio: 'ignore', timeout: 3000 }); } catch {}
+    }
+    return plistPath;
+  }
+
+  if (platform === 'linux') {
+    const desktopPath = getLinuxAutostartPath(paths.userHome);
+    const execCmd = [invoke.bin, ...invoke.prefixArgs, 'ensure', '--quiet']
+      .map((a) => (/\s/.test(a) ? `"${a}"` : a))
+      .join(' ');
+    const desktop = [
+      '[Desktop Entry]',
+      'Type=Application',
+      'Name=PII Agent Guard',
+      'Comment=AI 코딩 에이전트 개인정보 로컬 필터',
+      `Exec=${execCmd}`,
+      'Terminal=false',
+      'X-GNOME-Autostart-enabled=true',
+      '',
+    ].join('\n');
+    ensureDir(desktopPath);
+    fs.writeFileSync(desktopPath, desktop, 'utf8');
+    return desktopPath;
+  }
+  return false;
+}
+
+export function uninstallLoginAutoStart(paths = getPaths(), platform = process.platform) {
+  if (platform === 'win32') {
+    try {
+      const ps = "Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'PIIAgentGuard' -ErrorAction SilentlyContinue";
+      execFileSync('powershell', ['-NoProfile', '-Command', ps], { stdio: 'ignore' });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  if (platform === 'darwin') {
+    const plistPath = getMacLaunchAgentPath(paths.userHome);
+    if (fs.existsSync(plistPath)) {
+      if (process.platform === 'darwin' && process.env.PII_GUARD_SKIP_SYS_ENV !== '1') {
+        try { spawnSync('launchctl', ['unload', plistPath], { stdio: 'ignore', timeout: 3000 }); } catch {}
+      }
+      fs.unlinkSync(plistPath);
+      return true;
+    }
     return false;
   }
+  if (platform === 'linux') {
+    const desktopPath = getLinuxAutostartPath(paths.userHome);
+    if (fs.existsSync(desktopPath)) {
+      fs.unlinkSync(desktopPath);
+      return true;
+    }
+    return false;
+  }
+  return false;
 }
 
 const VSCODE_EXT_ID = 'local.pii-agent-guard-statusbar';
@@ -937,10 +1134,18 @@ export function initAll(options = {}) {
   const shims = installShims(paths, proxyUrl, ca, shimCommands);
 
   let shellProfiles = [];
-  if (nextProfile.shellProfile) {
-    shellProfiles = installShellAutoStart(paths);
+  if (process.platform === 'win32') {
+    if (nextProfile.shellProfile) {
+      shellProfiles = installShellAutoStart(paths);
+    } else {
+      uninstallShellAutoStart(paths);
+    }
   } else {
-    uninstallShellAutoStart(paths);
+    shellProfiles = installUnixShellEnv(paths, proxyUrl, ca, {
+      addPath: nextProfile.addPath,
+      setProxyEnv: nextProfile.setProxyEnv,
+      shellProfile: nextProfile.shellProfile,
+    });
   }
 
   const ideResult = installIdeExtensions(paths, nextProfile.ides);
@@ -952,13 +1157,20 @@ export function initAll(options = {}) {
 
   let userEnv = { applied: false };
   const shouldApplyUserEnv = setUserEnv || typeof addPath === 'boolean' || typeof setProxyEnv === 'boolean' || preserveProfile;
-  if (shouldApplyUserEnv && (setUserEnv || preserveProfile || typeof addPath === 'boolean' || typeof setProxyEnv === 'boolean')) {
-    if (setUserEnv || typeof addPath === 'boolean' || typeof setProxyEnv === 'boolean' || (preserveProfile && (nextProfile.addPath || nextProfile.setProxyEnv))) {
+  if (process.platform === 'win32') {
+    if (shouldApplyUserEnv && (setUserEnv || typeof addPath === 'boolean' || typeof setProxyEnv === 'boolean' || (preserveProfile && (nextProfile.addPath || nextProfile.setProxyEnv)))) {
       userEnv = applyWindowsUserEnv(paths, proxyUrl, ca, {
         addPath: nextProfile.addPath,
         setProxyEnv: nextProfile.setProxyEnv,
       });
     }
+  } else {
+    userEnv = {
+      applied: shellProfiles.length > 0,
+      addPath: nextProfile.addPath,
+      setProxyEnv: nextProfile.setProxyEnv,
+      files: shellProfiles,
+    };
   }
 
   let loginAutoStart = nextProfile.autostart;
@@ -967,7 +1179,7 @@ export function initAll(options = {}) {
       if (nextProfile.autostart) {
         loginAutoStart = installLoginAutoStart(paths);
       } else {
-        uninstallLoginAutoStart();
+        uninstallLoginAutoStart(paths);
         loginAutoStart = false;
       }
     }
@@ -1028,7 +1240,7 @@ export function uninstallAll({ keepPolicy = false, removeUserEnv = false } = {})
   const shellProfiles = uninstallShellAutoStart(paths);
   const ideExtensions = uninstallIdeExtensions(paths, VALID_IDES);
   const vscodeExtension = ideExtensions.includes('vscode');
-  const loginAutoStart = removeUserEnv && process.env.PII_GUARD_SKIP_SYS_ENV !== '1' ? uninstallLoginAutoStart() : false;
+  const loginAutoStart = removeUserEnv && process.env.PII_GUARD_SKIP_SYS_ENV !== '1' ? uninstallLoginAutoStart(paths) : false;
   const userEnv = removeUserEnv ? removeWindowsUserEnv(paths) : { removed: false, skippedBecauseFlag: true };
 
   if (fs.existsSync(paths.certDir)) {

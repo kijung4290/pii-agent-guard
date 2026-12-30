@@ -1,5 +1,5 @@
-// 단일 독립 실행파일(dist/pii-guard.exe) 빌더 — Node.js 공식 SEA(Single Executable Application) 사용.
-// 결과물 pii-guard.exe는 Node.js·OpenSSL·Git이 전혀 없는 Windows PC에서도 단독 실행된다.
+// 멀티 OS 단일 독립 실행파일 빌더 — Node.js 공식 SEA(Single Executable Application) 사용.
+// 결과물은 Node.js·OpenSSL·Git이 전혀 없는 Windows / macOS(arm64·x64) / Linux(x64·arm64)에서 단독 실행된다.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,6 +10,13 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(__dirname, '..');
 const distDir = path.join(pkgRoot, 'dist');
 fs.mkdirSync(distDir, { recursive: true });
+
+function getOutputBinaryName() {
+  if (process.platform === 'win32') return 'pii-guard.exe';
+  if (process.platform === 'darwin') return process.arch === 'arm64' ? 'pii-guard-darwin-arm64' : 'pii-guard-darwin-x64';
+  if (process.platform === 'linux') return process.arch === 'arm64' ? 'pii-guard-linux-arm64' : 'pii-guard-linux-x64';
+  return `pii-guard-${process.platform}-${process.arch}`;
+}
 
 // 1) vendor/detector 확인 (없으면 상위 워크스페이스에서 자동 동기화 시도)
 const vendorDir = path.join(pkgRoot, 'vendor', 'detector');
@@ -42,16 +49,16 @@ const esbuildArgs = [
   `--outfile=${bundleFile}`,
 ];
 
-console.log('[1/4] esbuild 번들링 중...');
+console.log(`[1/4] esbuild 번들링 중 (${process.platform}/${process.arch})...`);
 if (esbuildBin) {
   const r = spawnSync(esbuildBin, esbuildArgs, { stdio: 'inherit', shell: process.platform === 'win32' });
   if (r.status !== 0) throw new Error('esbuild 번들링 실패');
 } else {
-  const r = spawnSync('npx', ['--yes', 'esbuild', ...esbuildArgs], { stdio: 'inherit', shell: true });
+  const r = spawnSync('npx', ['--yes', 'esbuild', ...esbuildArgs], { stdio: 'inherit', shell: process.platform === 'win32' });
   if (r.status !== 0) throw new Error('npx esbuild 번들링 실패');
 }
 
-// 3) Node SEA 설정 및 블롭 생성 (검출 엔진 5종 + 위젯 + VS Code 확장 내장)
+// 3) Node SEA 설정 및 블롭 생성 (검출 엔진 5종 + 위젯 + IDE 상태바 확장 내장)
 console.log('[2/4] Node SEA 블롭 생성 중...');
 const seaBlob = path.join(distDir, 'sea-prep.blob');
 const seaConfig = {
@@ -76,13 +83,16 @@ fs.writeFileSync(seaConfigFile, JSON.stringify(seaConfig, null, 2), 'utf8');
 
 execFileSync(process.execPath, ['--experimental-sea-config', seaConfigFile], { stdio: 'inherit' });
 
-// 4) Node 바이너리 복사 및 postject로 블롭 주입
-console.log('[3/4] 단일 실행파일(pii-guard.exe) 생성 및 블롭 주입 중...');
-const exeName = process.platform === 'win32' ? 'pii-guard.exe' : 'pii-guard';
+// 4) Node 바이너리 복사, (macOS 서명 제거), postject 블롭 주입, (macOS ad-hoc 재서명)
+const exeName = getOutputBinaryName();
+console.log(`[3/4] 단일 실행파일(${exeName}) 생성 및 블롭 주입 중...`);
 const outExe = path.join(distDir, exeName);
 fs.copyFileSync(process.execPath, outExe);
 
-// Windows에서 node.exe 서명이 남아있으면 postject 경고가 날 수 있으나 주입은 정상 동작
+if (process.platform === 'darwin') {
+  execFileSync('codesign', ['--remove-signature', outExe], { stdio: 'inherit' });
+}
+
 const postjectArgs = [
   '--yes',
   'postject',
@@ -93,18 +103,32 @@ const postjectArgs = [
   'NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2',
   ...(process.platform === 'darwin' ? ['--macho-segment-name', 'NODE_SEA'] : []),
 ];
-const pj = spawnSync('npx', postjectArgs, { stdio: 'inherit', shell: true });
+const pj = spawnSync('npx', postjectArgs, { stdio: 'inherit', shell: process.platform === 'win32' });
 if (pj.status !== 0) throw new Error('postject 블롭 주입 실패');
+
+if (process.platform === 'darwin') {
+  execFileSync('codesign', ['--sign', '-', outExe], { stdio: 'inherit' });
+}
+if (process.platform !== 'win32') {
+  fs.chmodSync(outExe, 0o755);
+}
 
 // 5) 체크섬 생성 및 스모크 테스트
 console.log('[4/4] SHA-256 체크섬 생성 및 독립 실행 검증 중...');
 const exeBuf = fs.readFileSync(outExe);
 const sha = crypto.createHash('sha256').update(exeBuf).digest('hex');
-fs.writeFileSync(path.join(distDir, 'SHA256SUMS.txt'), `${sha}  ${exeName}\n`, 'utf8');
+fs.writeFileSync(path.join(distDir, `SHA256SUMS-${exeName}.txt`), `${sha}  ${exeName}\n`, 'utf8');
+if (process.platform === 'win32') {
+  fs.writeFileSync(path.join(distDir, 'SHA256SUMS.txt'), `${sha}  ${exeName}\n`, 'utf8');
+}
 
 const smoke = spawnSync(outExe, ['--version'], { encoding: 'utf8' });
 if (smoke.status !== 0) {
   throw new Error(`단일 실행파일 검증 실패: ${smoke.stderr || smoke.stdout}`);
+}
+const detectSmoke = spawnSync(outExe, ['detect', '--json'], { encoding: 'utf8' });
+if (detectSmoke.status !== 0) {
+  throw new Error(`단일 실행파일 detect 검증 실패: ${detectSmoke.stderr || detectSmoke.stdout}`);
 }
 console.log(`[완료] ${outExe} (v${smoke.stdout.trim()}, ${(exeBuf.length / 1024 / 1024).toFixed(1)} MB)`);
 console.log(`       SHA-256: ${sha}`);

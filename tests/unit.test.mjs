@@ -23,7 +23,17 @@ const {
 } = await import('../src/policy.mjs');
 const { decompressBody, extractInspectableContent, isInferencePath } = await import('../src/parser.mjs');
 const { evaluateHook } = await import('../src/hook.mjs');
-const { computeEnvRestorePlan, detectInstalledEnvironment, initAll, uninstallAll, runDoctor } = await import('../src/installer.mjs');
+const {
+  computeEnvRestorePlan,
+  detectInstalledEnvironment,
+  initAll,
+  installLoginAutoStart,
+  installUnixShellEnv,
+  runDoctor,
+  uninstallAll,
+  uninstallLoginAutoStart,
+  uninstallUnixShellEnv,
+} = await import('../src/installer.mjs');
 const { getPaths } = await import('../src/paths.mjs');
 
 let failed = 0;
@@ -309,10 +319,66 @@ await test('환경변수 스냅샷 정밀 원복: 다른 로컬 프록시·기�
   assert.equal(fbPlan.actions.HTTP_PROXY, null);
 });
 
+await test('macOS · Linux 셸 프로필(~/.zshrc·~/.bashrc) 및 로그인 자동실행(LaunchAgent·XDG) 생성/제거', () => {
+  process.env.PII_GUARD_SKIP_SYS_ENV = '1';
+  const paths = getPaths();
+  const zshrc = path.join(paths.userHome, '.zshrc');
+  fs.writeFileSync(zshrc, '# 기존 사용자 설정\nexport EDITOR=vim\n', 'utf8');
+
+  const fakeCa = { caCertFile: '/tmp/ca.pem', caBundleFile: '/tmp/ca-bundle.pem' };
+  const updated = installUnixShellEnv(paths, 'http://127.0.0.1:18765', fakeCa, {
+    addPath: true,
+    setProxyEnv: true,
+    shellProfile: true,
+  }, 'darwin');
+  assert.ok(updated.includes(zshrc));
+  const content = fs.readFileSync(zshrc, 'utf8');
+  assert.ok(content.includes('export EDITOR=vim'), '기존 사용자 설정 보존');
+  assert.ok(content.includes('HTTPS_PROXY="http://127.0.0.1:18765"'));
+  assert.ok(content.includes('CODEX_CA_CERTIFICATE="/tmp/ca-bundle.pem"'));
+  assert.ok(content.includes('# >>> pii-agent-guard >>>'));
+
+  // 전역 프록시 해제 시 블록에서 HTTPS_PROXY가 빠져야 함
+  installUnixShellEnv(paths, 'http://127.0.0.1:18765', fakeCa, {
+    addPath: true,
+    setProxyEnv: false,
+    shellProfile: false,
+  }, 'darwin');
+  const contentNoProxy = fs.readFileSync(zshrc, 'utf8');
+  assert.ok(!contentNoProxy.includes('HTTPS_PROXY='));
+  assert.ok(contentNoProxy.includes('__pii_shims='));
+
+  uninstallUnixShellEnv(paths);
+  const restored = fs.readFileSync(zshrc, 'utf8');
+  assert.ok(restored.includes('export EDITOR=vim'));
+  assert.ok(!restored.includes('pii-agent-guard'));
+
+  // macOS LaunchAgent plist 생성 및 제거
+  const plist = installLoginAutoStart(paths, 'darwin');
+  assert.ok(typeof plist === 'string' && fs.existsSync(plist));
+  assert.ok(fs.readFileSync(plist, 'utf8').includes('com.pii-agent-guard.daemon'));
+  assert.equal(uninstallLoginAutoStart(paths, 'darwin'), true);
+  assert.equal(fs.existsSync(plist), false);
+
+  // Linux XDG autostart desktop 생성 및 제거
+  const desktop = installLoginAutoStart(paths, 'linux');
+  assert.ok(typeof desktop === 'string' && fs.existsSync(desktop));
+  assert.ok(fs.readFileSync(desktop, 'utf8').includes('[Desktop Entry]'));
+  assert.equal(uninstallLoginAutoStart(paths, 'linux'), true);
+  assert.equal(fs.existsSync(desktop), false);
+  delete process.env.PII_GUARD_SKIP_SYS_ENV;
+});
+
 await test('실시간 업데이터: 모의 GitHub Releases SHA-256 검증 교체 및 변조 차단', async () => {
   const http = await import('node:http');
-  const { checkForUpdate, applyUpdate, sha256Buffer } = await import('../src/updater.mjs');
+  const { checkForUpdate, applyUpdate, getPlatformAssetName, sha256Buffer } = await import('../src/updater.mjs');
 
+  assert.equal(getPlatformAssetName('win32', 'x64'), 'pii-guard.exe');
+  assert.equal(getPlatformAssetName('darwin', 'arm64'), 'pii-guard-darwin-arm64');
+  assert.equal(getPlatformAssetName('darwin', 'x64'), 'pii-guard-darwin-x64');
+  assert.equal(getPlatformAssetName('linux', 'x64'), 'pii-guard-linux-x64');
+
+  const binName = getPlatformAssetName();
   const fakeNewBin = Buffer.from('FAKE_NEW_EXE_v9_9_9');
   const goodHash = sha256Buffer(fakeNewBin);
   let serveBadHash = false;
@@ -325,20 +391,20 @@ await test('실시간 업데이터: 모의 GitHub Releases SHA-256 검증 교체
         tag_name: 'v9.9.9',
         html_url: `http://127.0.0.1:${port}/release`,
         assets: [
-          { name: 'pii-guard.exe', browser_download_url: `http://127.0.0.1:${port}/pii-guard.exe`, size: fakeNewBin.length },
+          { name: binName, browser_download_url: `http://127.0.0.1:${port}/${binName}`, size: fakeNewBin.length },
           { name: 'SHA256SUMS.txt', browser_download_url: `http://127.0.0.1:${port}/SHA256SUMS.txt` },
         ],
       }));
       return;
     }
-    if (req.url === '/pii-guard.exe') {
+    if (req.url === `/${binName}`) {
       res.writeHead(200);
       res.end(fakeNewBin);
       return;
     }
     if (req.url === '/SHA256SUMS.txt') {
       res.writeHead(200, { 'content-type': 'text/plain' });
-      res.end(`${serveBadHash ? '0'.repeat(64) : goodHash}  pii-guard.exe\n`);
+      res.end(`${serveBadHash ? '0'.repeat(64) : goodHash}  ${binName}\n`);
       return;
     }
     res.writeHead(404);

@@ -30,14 +30,26 @@ function extractCommandText(args = {}) {
 }
 
 function tryCopyToClipboard(text) {
-  if (process.platform !== 'win32' || !text || process.env.PII_GUARD_NO_CLIPBOARD === '1') return false;
+  if (!text || process.env.PII_GUARD_NO_CLIPBOARD === '1') return false;
   try {
-    const res = spawnSync('powershell', ['-NoProfile', '-Command', '[Console]::InputEncoding=[Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())'], {
-      input: text,
-      encoding: 'utf8',
-      timeout: 2000,
-    });
-    return res.status === 0;
+    if (process.platform === 'win32') {
+      const res = spawnSync('powershell', ['-NoProfile', '-Command', '[Console]::InputEncoding=[Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())'], {
+        input: text,
+        encoding: 'utf8',
+        timeout: 2000,
+      });
+      return res.status === 0;
+    }
+    if (process.platform === 'darwin') {
+      const res = spawnSync('pbcopy', [], { input: text, encoding: 'utf8', timeout: 2000 });
+      return res.status === 0;
+    }
+    // Linux (Wayland wl-copy -> X11 xclip -> xsel 순 시도)
+    for (const [cmd, args] of [['wl-copy', []], ['xclip', ['-selection', 'clipboard']], ['xsel', ['--clipboard', '--input']]]) {
+      const res = spawnSync(cmd, args, { input: text, encoding: 'utf8', timeout: 2000 });
+      if (res.status === 0) return true;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -100,7 +112,8 @@ export async function evaluateHook(agent, payload = {}, policyState = loadPolicy
       if (res.blocked) {
         recordStat('hook-antigravity-prompt', res.counts);
         const copied = action === 'mask' ? tryCopyToClipboard(res.masked) : false;
-        const clipNote = copied ? '\n(가린 문장을 클립보드에 자동 복사했습니다 — Ctrl+V로 바로 붙여넣어 전송하세요.)' : '';
+        const pasteKey = process.platform === 'darwin' ? 'Cmd+V' : 'Ctrl+V';
+        const clipNote = copied ? `\n(가린 문장을 클립보드에 자동 복사했습니다 — ${pasteKey}로 바로 붙여넣어 전송하세요.)` : '';
         const msg = `[PII Agent Guard] 개인정보가 감지되어 원문 전송을 멈췄습니다 (${res.summary}).${clipNote}\n가린 문장:\n${res.masked}`;
         return {
           exitCode: 0,

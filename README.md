@@ -1,8 +1,9 @@
-# PII Agent Guard (v0.2.3)
+# PII Agent Guard (v0.2.4)
 
-**Claude Code · Codex · Antigravity** (그리고 이를 감싸 실행하는 **Herdr · Orca · Paseo · VS Code · 터미널 · 데스크톱 앱**)에서 개인정보가 **AI 회사 서버로 전송되기 전에 내 PC에서 자동으로 가리거나 차단**하는 로컬 개인정보 필터입니다.
+**Windows · macOS (Apple Silicon / Intel) · Linux (x64)** 지원!
+**Claude Code · Codex · Antigravity** (그리고 이를 감싸 실행하는 **Herdr · Orca · Paseo · VS Code · Antigravity IDE · Cursor · Windsurf · 터미널 · 데스크톱 앱**)에서 개인정보가 **AI 회사 서버로 전송되기 전에 내 PC에서 자동으로 가리거나 차단**하는 로컬 개인정보 필터입니다.
 
-기존 크롬 확장 [personal-information-filter-in-ai](https://github.com/kijung4290/personal-information-filter-in-ai)의 한국어 개인정보 검출 엔진을 내장하고 있으며, **배포본(`Setup.exe` / `pii-guard.exe`)은 Node.js · OpenSSL · Git 등 개발환경이 전혀 없는 Windows PC에서도 단독으로 작동**합니다.
+기존 크롬 확장 [personal-information-filter-in-ai](https://github.com/kijung4290/personal-information-filter-in-ai)의 한국어 개인정보 검출 엔진을 내장하고 있으며, **배포본(`Setup.exe` / `pii-guard.exe` / `pii-guard-darwin-*` / `pii-guard-linux-x64`)은 Node.js · OpenSSL · Git 등 개발환경이 전혀 없는 PC에서도 단독으로 작동**합니다.
 
 ---
 
@@ -15,7 +16,7 @@
 3. 이미 열려 있던 **VS Code · Antigravity IDE · Cursor · Windsurf · Herdr · Orca · 데스크톱 앱 · 터미널**은 한 번 닫았다가 다시 열어 주세요.
 4. 설치 후에도 상태바의 **`환경`** 버튼 또는 터미널 **`pii-guard setup`**으로 언제든 바꿀 수 있습니다.
 
-### 방법 2: PowerShell 1줄 설치
+### 방법 2: Windows PowerShell 1줄 설치
 ```powershell
 # 현재 PC 환경 자동 감지 설치
 irm https://raw.githubusercontent.com/kijung4290/pii-agent-guard/main/installer/install.ps1 | iex
@@ -23,6 +24,20 @@ irm https://raw.githubusercontent.com/kijung4290/pii-agent-guard/main/installer/
 # 설치 직후 환경 맞춤 설정 창 바로 열기
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/kijung4290/pii-agent-guard/main/installer/install.ps1))) -Custom
 ```
+
+### 방법 3: macOS · Linux 1줄 설치 (Apple Silicon · Intel · Linux x64)
+```bash
+# 현재 PC 환경 자동 감지 설치 (~/.local/bin/pii-guard 설치 + ~/.zshrc·~/.bashrc + IDE 하단 상태바 + 자동 시작)
+curl -fsSL https://raw.githubusercontent.com/kijung4290/pii-agent-guard/main/installer/install.sh | bash
+
+# 대화형으로 본인 환경·환경변수 직접 선택하며 설치
+curl -fsSL https://raw.githubusercontent.com/kijung4290/pii-agent-guard/main/installer/install.sh | bash -s -- --custom
+
+# 예: Claude + Antigravity만 쓰고 전역 프록시 환경변수는 제외
+curl -fsSL https://raw.githubusercontent.com/kijung4290/pii-agent-guard/main/installer/install.sh | bash -s -- --agents claude,antigravity --no-proxy-env
+```
+- **macOS / Linux 상태 표시:** VS Code · Antigravity IDE · Cursor · Windsurf는 **네이티브 하단 상태바 확장**이 자동 설치되며, Herdr · Orca · 터미널에서는 `pii-guard bar` 내장 토글 바를 사용할 수 있습니다. *(창 외부 Win32 도킹 바는 Windows 전용)*
+- **로그인 자동 실행:** macOS는 `~/Library/LaunchAgents/com.pii-agent-guard.daemon.plist`, Linux는 `~/.config/autostart/pii-agent-guard.desktop`에 자동 등록되며 `pii-guard uninstall` 시 깔끔하게 제거됩니다.
 
 ---
 

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: '릴리스 태그 (예: v0.2.0)'
+        description: '릴리스 태그 (예: v0.2.4)'
         required: false
 
 permissions:
@@ -40,23 +40,78 @@ jobs:
           Write-Host "Building Setup for version $ver"
           iscc "/DAppVersion=$ver" installer/setup.iss
 
-      - name: 전체 릴리스 SHA256SUMS.txt 생성
-        shell: pwsh
-        run: |
-          $files = Get-ChildItem -Path dist -Include 'pii-guard.exe','PII-Agent-Guard-Setup-*.exe' -File
-          $lines = foreach ($f in $files) {
-            $h = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLower()
-            "$h  $($f.Name)"
-          }
-          $lines | Set-Content -Path dist/SHA256SUMS.txt -Encoding ASCII
-          Get-Content dist/SHA256SUMS.txt
+      - name: Windows 아티팩트 업로드
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: |
+            dist/pii-guard.exe
+            dist/PII-Agent-Guard-Setup-*.exe
+          if-no-files-found: error
 
-      - name: GitHub Release 게시 (실시간 자동 업데이트 연동)
+  build-unix:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            name: macos-arm64
+            binary: pii-guard-darwin-arm64
+          - os: macos-15-intel
+            name: macos-x64
+            binary: pii-guard-darwin-x64
+          - os: ubuntu-22.04
+            name: linux-x64
+            binary: pii-guard-linux-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: 체크아웃
+        uses: actions/checkout@v4
+
+      - name: Node.js 22 설정
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 단위 및 E2E 프록시 자동 테스트 (${{ matrix.name }})
+        run: |
+          node tests/unit.test.mjs
+          node tests/proxy.test.mjs
+
+      - name: install.sh 구문 검증
+        run: bash -n installer/install.sh
+
+      - name: 단일 실행파일(${{ matrix.binary }}) 빌드 및 스모크 테스트
+        run: node tools/build-exe.mjs
+
+      - name: Unix 아티팩트 업로드
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.name }}
+          path: dist/${{ matrix.binary }}
+          if-no-files-found: error
+
+  publish-release:
+    needs: [build-windows, build-unix]
+    runs-on: ubuntu-latest
+    steps:
+      - name: 모든 플랫폼 아티팩트 다운로드
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: 실행 권한 설정 및 통합 SHA256SUMS.txt 생성
+        run: |
+          cd release-files
+          chmod +x pii-guard-darwin-* pii-guard-linux-* || true
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: GitHub Release 게시 (Windows · macOS · Linux 통합)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: |
-            dist/pii-guard.exe
-            dist/PII-Agent-Guard-Setup-*.exe
-            dist/SHA256SUMS.txt
+          files: release-files/*

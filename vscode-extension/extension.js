@@ -24,6 +24,16 @@ function getCliCommand() {
     if (fs.existsSync(standalone)) {
       return { bin: standalone, prefixArgs: [], dataDir };
     }
+  } else {
+    const unixCandidates = [
+      path.join(os.homedir(), '.local', 'bin', 'pii-guard'),
+      '/usr/local/bin/pii-guard',
+    ];
+    for (const c of unixCandidates) {
+      if (fs.existsSync(c)) {
+        return { bin: c, prefixArgs: [], dataDir };
+      }
+    }
   }
   const entry = path.join(dataDir, 'shims', 'pii-guard-entry.mjs');
   return { bin: 'node', prefixArgs: [entry], dataDir };
@@ -170,7 +180,7 @@ function activate(context) {
         id: 'setup',
       },
       {
-        label: '$(window) 하단 도킹 위젯 다시 열기',
+        label: process.platform === 'win32' ? '$(window) 하단 도킹 위젯 다시 열기' : '$(terminal) 터미널 토글 바 열기 (pii-guard bar)',
         id: 'widget',
       },
       {
@@ -196,9 +206,25 @@ function activate(context) {
       } else if (chosen.id.startsWith('mode:')) {
         await runGuardCli(['policy', 'mode', chosen.id.slice(5)]);
       } else if (chosen.id === 'setup') {
-        await runGuardCli(['setup']);
+        if (process.platform === 'win32') {
+          await runGuardCli(['setup']);
+        } else {
+          const term = vscode.window.createTerminal('PII Agent Guard 설정');
+          term.show();
+          const { bin, prefixArgs } = getCliCommand();
+          const cmd = prefixArgs.length ? `"${bin}" "${prefixArgs[0]}" setup` : `"${bin}" setup`;
+          term.sendText(cmd);
+        }
       } else if (chosen.id === 'widget') {
-        await runGuardCli(['widget']);
+        if (process.platform === 'win32') {
+          await runGuardCli(['widget']);
+        } else {
+          const term = vscode.window.createTerminal('PII Agent Guard 바');
+          term.show();
+          const { bin, prefixArgs } = getCliCommand();
+          const cmd = prefixArgs.length ? `"${bin}" "${prefixArgs[0]}" bar` : `"${bin}" bar`;
+          term.sendText(cmd);
+        }
       } else if (chosen.id === 'recent') {
         if (!st.recent.length) {
           vscode.window.showInformationMessage('최근 5분간 가림·차단된 내역이 없습니다.');
