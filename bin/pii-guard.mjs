@@ -323,7 +323,7 @@ async function main() {
       // 터미널 시작 시 자동 호출: 프록시와 플로팅 위젯이 꺼져 있으면 기동하고 짧은 사용법 배너 출력
       const st = await startDaemon();
       if (process.platform === 'win32' && !hasFlag('--no-widget')) {
-        try { launchWidget(); } catch {}
+        try { launchWidget({ automatic: true }); } catch {}
       }
       if (!hasFlag('--quiet')) {
         printStartupBanner(st, loadPolicy());

@@ -578,6 +578,51 @@ await test('통계 날짜는 PC 시각을 따름', () => {
 });
 
 if (process.platform === 'win32') {
+  await test('Windows: 터미널 자동 시작은 위젯을 재사용하고 직접 요청한 설정만 전달', async () => {
+    const { isWidgetRunning, launchWidget } = await import('../src/widget.mjs');
+    const { dataDir, shimsDir } = getPaths();
+    const starting = path.join(dataDir, 'widget.start');
+    const setup = path.join(dataDir, 'widget.setup');
+    const show = path.join(dataDir, 'widget.show');
+    const widget = path.join(shimsDir, 'pii-guard-widget.ps1');
+    fs.mkdirSync(shimsDir, { recursive: true });
+    fs.writeFileSync(starting, '');
+    assert.equal(launchWidget({ automatic: true }).launched, false, '이미 시작 중');
+    fs.unlinkSync(starting);
+
+    // 실제 위젯과 같은 Windows 파일 잠금만 잡고 창을 띄우지 않는다.
+    const owner = spawn('powershell.exe', ['-NoProfile', '-Command', [
+      "$f = [IO.File]::Open((Join-Path $env:PII_GUARD_HOME 'widget.lock'), 'OpenOrCreate', 'ReadWrite', 'None')",
+      "[Console]::WriteLine('ready')",
+      "Start-Sleep -Seconds 20",
+    ].join('; ')], { windowsHide: true, stdio: ['ignore', 'pipe', 'inherit'] });
+    const closed = new Promise((resolve) => owner.once('close', resolve));
+    try {
+      await Promise.race([new Promise((resolve) => owner.stdout.once('data', resolve)), closed]);
+      assert.equal(isWidgetRunning(dataDir), true);
+      for (let i = 0; i < 10; i++) assert.equal(launchWidget({ automatic: true }).launched, false);
+      for (const file of [widget, starting, setup, show]) assert.equal(fs.existsSync(file), false, file);
+      assert.equal(launchWidget({ openSetup: true }).launched, false);
+      assert.equal(fs.existsSync(setup), true);
+      assert.equal(fs.existsSync(show), false);
+      assert.equal(launchWidget().launched, false);
+      assert.equal(fs.existsSync(show), true);
+
+      // 동시에 도착한 두 번째 스크립트는 초기화와 PID 변경 전에 조용히 종료한다.
+      const src = path.resolve(import.meta.dirname, '../src/widget.ps1');
+      fs.writeFileSync(widget, '\uFEFF' + fs.readFileSync(src, 'utf8').replace(/^\uFEFF/, ''));
+      const result = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass',
+        '-File', widget, '-CliBin', process.execPath, '-DataDir', dataDir],
+      { windowsHide: true, timeout: 8000, encoding: 'utf8' });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(fs.existsSync(path.join(dataDir, 'widget.pid')), false);
+    } finally {
+      owner.kill();
+      await closed;
+    }
+    assert.equal(isWidgetRunning(dataDir), false, '비정상 종료 뒤에는 남은 파일이 실행을 막지 않음');
+  });
+
   await test('Windows: 한글 폴더의 래퍼가 원본을 한 번만 부르고 인수·입력·종료 코드를 그대로 전달', () => {
     const paths = { ...getPaths(), shimsDir: path.join(tmpRoot, '홍길동', 'shims') };
     installShims(paths, 'http://127.0.0.1:1', { caCertFile: 'C:\\c\\ca.pem', caBundleFile: 'C:\\c\\b.pem' }, ['claude']);

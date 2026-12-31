@@ -1,4 +1,4 @@
-# PII Agent Guard (v0.2.6)
+# PII Agent Guard (v0.2.7)
 
 **Windows · macOS (Apple Silicon / Intel) · Linux (x64 / arm64)** 지원!
 **Claude Code · Codex · Antigravity** (그리고 이를 감싸 실행하는 **Herdr · Orca · Paseo · VS Code · Antigravity IDE · Cursor · Windsurf · 터미널 · 데스크톱 앱**)에서 개인정보가 **AI 회사 서버로 전송되기 전에 내 PC에서 자동으로 가리거나 차단**하는 로컬 개인정보 필터입니다.
@@ -77,6 +77,8 @@ curl -fsSL https://raw.githubusercontent.com/kijung4290/pii-agent-guard/main/ins
    - **사용 환경 · 환경변수 · 하단 바 설정 열기** / 업데이트 확인 / 도움말 보기
 
 ### 2. Herdr · Orca · 데스크톱 앱 · 터미널에서 사용하기
+Windows에서 터미널 자동 시작을 켜면 새 PowerShell 창이나 탭마다 `pii-guard ensure`가 실행됩니다. 같은 사용자의 터미널은 실행 중인 프록시와 하단 위젯을 공유합니다. 새 터미널을 여러 개 동시에 열어도 위젯은 한 개만 유지되고 트레이로 숨긴 상태와 열어 둔 설정 창도 그대로 남습니다.
+
 1. 설치 후 이미 실행 중이던 **Herdr 앱(`herdr-app`)과 `herdr-core` 데몬**을 한 번 재시작합니다.
    - 기존 Herdr의 상태 감지(Working / Blocked / Done) 훅은 자동으로 보존됩니다.
 2. **방법 A — 창 맨 아래 밀착 슬림 상태바 (기본, VS Code 스타일)**: Herdr·Orca·Claude Desktop·Codex 앱·터미널 창을 활성화하면 **창 실제 하단 테두리 안쪽(높이 24px)**에 VS Code 상태바와 유사한 얇은 바가 자동으로 딱 붙습니다.

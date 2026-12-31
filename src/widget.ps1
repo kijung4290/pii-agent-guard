@@ -5,6 +5,18 @@
   [switch]$OpenSetup
 )
 
+# 실행 중에는 같은 데이터 폴더의 위젯 한 개만 이 파일을 열 수 있다.
+# 강제 종료나 재부팅 때도 Windows가 잠금을 해제하므로 PID가 재사용돼도 복구된다.
+try {
+  $widgetLock = [IO.File]::Open((Join-Path $DataDir 'widget.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+} catch [IO.IOException] {
+  if (($_.Exception.HResult -band 0xffff) -eq 32) { exit 0 }
+  throw
+}
+Remove-Item -LiteralPath (Join-Path $DataDir 'widget.start') -Force -ErrorAction SilentlyContinue
+$setupRequest = Join-Path $DataDir 'widget.setup'
+$showRequest = Join-Path $DataDir 'widget.show'
+
 Add-Type -AssemblyName PresentationFramework
 Add-Type -AssemblyName PresentationCore
 Add-Type -AssemblyName WindowsBase
@@ -58,19 +70,20 @@ public static class PiiWin32 {
 }
 "@
 
-# 단일 인스턴스 보장 (PID 파일 + 프로세스 정리)
+# 잠금을 쓰지 않던 구버전에서 덮어 설치했을 때만 같은 경로의 위젯을 정리한다.
 $widgetPidFile = Join-Path $DataDir 'widget.pid'
-if (Test-Path $widgetPidFile) {
+if (Test-Path -LiteralPath $widgetPidFile) {
   try {
-    $oldPid = [int](Get-Content $widgetPidFile -Raw).Trim()
+    $oldPid = [int](Get-Content -LiteralPath $widgetPidFile -Raw).Trim()
     if ($oldPid -and $oldPid -ne $PID) {
-      # 재부팅 뒤에는 같은 번호를 다른 프로그램이 쓰고 있을 수 있으므로 위젯인지 확인하고 끈다.
-      $oldProc = Get-CimInstance Win32_Process -Filter "ProcessId=$oldPid" -ErrorAction SilentlyContinue
-      if ($oldProc -and $oldProc.CommandLine -like '*pii-guard-widget.ps1*') { Stop-Process -Id $oldPid -Force -ErrorAction SilentlyContinue }
+      $oldProc = Get-CimInstance Win32_Process -Filter "ProcessId=$oldPid AND Name='powershell.exe'" -ErrorAction SilentlyContinue
+      if ($oldProc -and $oldProc.CommandLine.Contains('-File "' + $PSCommandPath + '"')) {
+        Stop-Process -Id $oldPid -Force -ErrorAction SilentlyContinue
+      }
     }
   } catch {}
 }
-Set-Content -Path $widgetPidFile -Value $PID -Encoding ASCII
+Set-Content -LiteralPath $widgetPidFile -Value $PID -Encoding ASCII
 
 $policyFile   = Join-Path $DataDir 'policy.json'
 $runtimeFile  = Join-Path $DataDir 'runtime.json'
@@ -954,7 +967,12 @@ function New-DarkCheckBox([string]$label, [bool]$checked) {
 function Show-SettingsDialog {
   param([string]$InitialTab = 'env')
 
+  if ($script:settingsDialog -and $script:settingsDialog.IsVisible) {
+    $script:settingsDialog.Activate() | Out-Null
+    return
+  }
   $dlg = New-Object System.Windows.Window
+  $script:settingsDialog = $dlg
   $dlg.Title = 'PII Agent Guard — 설정'
   $dlg.Width = 540
   $dlg.Height = 610
@@ -1352,7 +1370,7 @@ function Show-SettingsDialog {
   $tabs.SelectedIndex = if ($InitialTab -eq 'rules') { 1 } else { 0 }
   $rootDock.Children.Add($tabs) | Out-Null
   $dlg.Content = $rootDock
-  $dlg.ShowDialog() | Out-Null
+  try { $dlg.ShowDialog() | Out-Null } finally { $script:settingsDialog = $null }
 }
 
 $sbUpdateBtn.Add_Click({ Run-UpdateFlow })
@@ -1459,11 +1477,24 @@ $script:trayIcon.Add_MouseClick({
   }
 })
 
+# 터미널 자동 시작은 표시 상태를 보존한다. 직접 실행한 widget과 setup만 기존 창에 전달한다.
+function Receive-WidgetRequest {
+  if ([IO.File]::Exists($showRequest)) {
+    [IO.File]::Delete($showRequest)
+    if (-not $window.IsVisible) { $mShow.PerformClick() }
+  }
+  if ([IO.File]::Exists($setupRequest)) {
+    [IO.File]::Delete($setupRequest)
+    Show-SettingsDialog -InitialTab 'env'
+  }
+}
+
 $timer = New-Object System.Windows.Threading.DispatcherTimer
 $timer.Interval = [TimeSpan]::FromSeconds(2)
 $timer.Add_Tick({
   Render-State
   Sync-DockPrefIfChanged
+  Receive-WidgetRequest
 })
 $timer.Start()
 
@@ -1497,7 +1528,7 @@ $window.Add_Closed({
     $script:trayIcon.Visible = $false
     $script:trayIcon.Dispose()
   }
-  Remove-Item -Path $widgetPidFile -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $widgetPidFile -Force -ErrorAction SilentlyContinue
   [System.Windows.Threading.Dispatcher]::CurrentDispatcher.InvokeShutdown()
 })
 
@@ -1509,4 +1540,4 @@ if ($script:widgetStyle -eq 'tray' -and -not $OpenSetup) {
   $window.Show()
   Sync-AppDock
 }
-[System.Windows.Threading.Dispatcher]::Run()
+try { [System.Windows.Threading.Dispatcher]::Run() } finally { $widgetLock.Dispose() }

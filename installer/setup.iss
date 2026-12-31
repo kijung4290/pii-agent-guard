@@ -3,7 +3,7 @@
 ; 설치 중 본인이 자주 사용하는 AI 에이전트 · IDE · 환경변수 · 하단 바 스타일을 직접 선택할 수 있다.
 
 #ifndef AppVersion
-  #define AppVersion "0.2.6"
+  #define AppVersion "0.2.7"
 #endif
 
 [Setup]
