@@ -71,8 +71,30 @@ try {
   const hook = run(['hook', '--agent', 'codex'], { input: JSON.stringify({ hookEventName: 'UserPromptSubmit', prompt: '김민수 씨 010-2345-6789' }) });
   assert.equal(JSON.parse(hook).decision, 'block', '프록시를 거치지 않는 앱에서는 훅이 막아야 함');
 
-  // 프록시 데몬 시작과 종료
-  run(['start']);
+  // Codex가 읽는 실제 명령을 셸에서 실행해 공백 경로와 PowerShell 호출 구문까지 검사한다.
+  const hookFile = path.join(home, '.codex', 'hooks.json');
+  const codexHooks = () => JSON.parse(fs.readFileSync(hookFile, 'utf8')).hooks;
+  const active = codexHooks();
+  const command = active.UserPromptSubmit[0].hooks[0].command;
+  assert.equal(active.PreToolUse[0].hooks[0].command, command);
+  const win = process.platform === 'win32';
+  const submit = (prompt) => {
+    const result = spawnSync(win ? 'powershell.exe' : '/bin/sh',
+      win ? ['-NoProfile', '-NonInteractive', '-Command', command] : ['-c', command],
+      { env, input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', prompt }), encoding: 'utf8', timeout: 15000, windowsHide: true });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  assert.deepEqual(submit('hello'), {});
+  assert.equal(submit('010-2345-6789').decision, 'block');
+  run(['off']);
+  assert.deepEqual(codexHooks(), {});
+  run(['init', '--preserve-profile']);
+  assert.deepEqual(codexHooks(), {});
+
+  // 보호 재개 시 훅 복원과 프록시 데몬 시작 및 종료
+  run(['on']);
+  assert.deepEqual(codexHooks(), active);
   assert.equal(await health(port), 200);
   const doctor = run(['doctor']);
   assert.ok(!doctor.includes('[WARN]'), doctor);

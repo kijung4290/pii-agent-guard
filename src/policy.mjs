@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getPaths } from './paths.mjs';
+import { toggleCodexHooks } from './hook-config.mjs';
 import { loadEngine } from './engine.mjs';
 
 export const VALID_AGENTS = ['claude', 'codex', 'antigravity'];
@@ -165,7 +166,16 @@ export function savePolicy(state) {
 export function setEnabled(enabled) {
   const state = loadPolicy();
   state.prefs.enabled = Boolean(enabled);
-  return savePolicy(state);
+  const saved = savePolicy(state);
+  if (saved.prefs.installProfile.agents.includes('codex')) {
+    try {
+      toggleCodexHooks(getPaths(), saved.prefs.enabled);
+    } catch (err) {
+      // Codex 설정에 문제가 있어도 프록시와 다른 에이전트의 보호 전환은 계속한다.
+      console.error(`[경고] Codex 훅 설정을 변경하지 못했습니다. hooks.json을 확인하세요. (${err.code || err.name})`);
+    }
+  }
+  return saved;
 }
 
 export function setAction(action) {

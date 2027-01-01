@@ -1,12 +1,14 @@
-# PII Agent Guard v0.2.7
+# PII Agent Guard v0.2.8
 
-Windows에서 PowerShell 창이나 탭을 열 때 하단 위젯이 꺼졌다가 다시 켜지는 문제를 고쳤습니다.
+보호를 끄면 Codex에서 PII Agent Guard 훅을 실행하지 않습니다. Windows에서 `Hook failed`가 반복되던 문제도 고쳤습니다.
 
 ## 달라진 점
 
-- 새 터미널은 실행 중인 위젯과 프록시를 그대로 사용합니다. 트레이에 숨겨 둔 상태와 열어 둔 설정 창도 유지됩니다.
-- 여러 터미널이 동시에 시작해도 같은 데이터 폴더에서는 위젯 한 개만 실행됩니다. 위젯이 비정상 종료되면 다음 터미널에서 다시 시작할 수 있습니다.
-- `pii-guard setup`과 `pii-guard widget`은 실행 중인 위젯에 설정 창 열기와 상태바 표시를 요청합니다.
+- 위젯, IDE 상태바, 터미널에서 보호를 끄면 PII Agent Guard의 Codex 훅 두 개를 해제합니다. 다른 도구의 훅은 유지합니다.
+- 보호를 꺼 둔 채 업데이트해도 훅이 다시 등록되지 않습니다. 보호를 켜면 두 훅을 복원하고 진행 문구로 ‘개인정보 검사’를 사용합니다.
+- Windows PowerShell에서 공백이 있는 설치 경로를 올바르게 실행합니다. `pii-guard doctor`는 보호를 꺼서 훅을 해제한 상태를 정상으로 표시합니다.
+
+열려 있던 대화에 이전 훅 표시가 남으면 Codex를 다시 시작하세요. 보호를 켠 뒤 훅 검토 요청이 나오면 앱의 훅 설정이나 CLI의 `/hooks`에서 변경된 두 명령을 확인하고 승인하세요.
 
 ## 업데이트 방법
 
@@ -14,7 +16,7 @@ Windows에서 PowerShell 창이나 탭을 열 때 하단 위젯이 꺼졌다가 
 
 | 운영체제 | 설치 방법 |
 | --- | --- |
-| Windows | `PII-Agent-Guard-Setup-0.2.7.exe` |
+| Windows | `PII-Agent-Guard-Setup-0.2.8.exe` |
 | macOS · Linux | README의 한 줄 설치 명령 |
 
 Windows 설치 파일에는 코드 서명이 없어 SmartScreen 경고가 나타날 수 있습니다. macOS 실행본은 Apple 공증을 받지 않았습니다.

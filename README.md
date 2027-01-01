@@ -1,4 +1,4 @@
-# PII Agent Guard (v0.2.7)
+# PII Agent Guard (v0.2.8)
 
 **Windows · macOS (Apple Silicon / Intel) · Linux (x64 / arm64)** 지원!
 **Claude Code · Codex · Antigravity** (그리고 이를 감싸 실행하는 **Herdr · Orca · Paseo · VS Code · Antigravity IDE · Cursor · Windsurf · 터미널 · 데스크톱 앱**)에서 개인정보가 **AI 회사 서버로 전송되기 전에 내 PC에서 자동으로 가리거나 차단**하는 로컬 개인정보 필터입니다.
@@ -96,6 +96,8 @@ Windows에서 터미널 자동 시작을 켜면 새 PowerShell 창이나 탭마�
   - 파일을 읽을 때(`read_file`)는 개인정보를 `[이름1]`, `[전화번호1]`로 가린 임시 사본을 자동으로 대신 읽습니다.
   - 채팅창에 개인정보를 직접 입력하면 원문 전송을 멈추고 **가린 문장을 클립보드에 자동 복사**합니다(`Ctrl+V`로 바로 붙여넣어 전송).
 - **Codex 데스크톱 앱**: 설치 후 앱을 완전히 종료했다가 다시 실행하면 사용자 환경변수(`HTTPS_PROXY`, `CODEX_CA_CERTIFICATE`, `SSL_CERT_FILE`)와 `~/.codex/hooks.json`이 적용됩니다.
+  - 위젯이나 터미널에서 보호를 끄면 Codex의 입력 전 검사와 도구 실행 전 검사에서 PII Agent Guard 훅만 해제합니다. 보호를 다시 켜면 두 훅을 복원합니다.
+  - 보호 설정은 즉시 바뀝니다. 열려 있던 대화에 예전 훅 표시가 남으면 Codex를 다시 시작하세요. 처음 보호를 켰을 때 훅 검토 요청이 나오면 앱의 훅 설정이나 CLI의 `/hooks`에서 두 명령을 확인한 뒤 승인하세요.
 
 ---
 

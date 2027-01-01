@@ -86,9 +86,12 @@ jobs:
           $app = "$env:LOCALAPPDATA\Programs\PII Agent Guard"
           gh release download --pattern 'PII-Agent-Guard-Setup-*.exe' --dir old
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force "$HOME\.codex" | Out-Null
           Invoke-Setup (Get-Item old\*.exe).FullName
           & "$app\pii-guard.exe" start
           if (-not (Test-Guard)) { throw '이전 버전이 실행되지 않음' }
+          & "$app\pii-guard.exe" policy mode strict
+          & "$app\pii-guard.exe" off
 
           # 한글 폴더와 %변수%가 든 PATH로 시작한다.
           $mine = '%USERPROFILE%\bin;C:\' + [char]0xD55C + [char]0xAE00 + '\bin'
@@ -98,6 +101,17 @@ jobs:
           $version = (& "$app\pii-guard.exe" --version).Trim()
           if (-not $setup.EndsWith("-$version.exe")) { throw "덮어 설치되지 않음 $version" }
           if (-not (Test-Guard)) { throw '설치 뒤 필터가 켜지지 않음' }
+          $policy = & "$app\pii-guard.exe" policy show | ConvertFrom-Json
+          if ($policy.enabled -ne $false -or $policy.mode -ne 'strict') { throw '보호 설정이 초기화됨' }
+          $hooks = "$HOME\.codex\hooks.json"
+          if ((Test-Path $hooks) -and (Select-String -LiteralPath $hooks -Pattern 'hook --agent codex' -Quiet)) { throw '보호 중지 중 훅이 남음' }
+          & "$app\pii-guard.exe" on
+          $groups = (Get-Content -Raw $hooks | ConvertFrom-Json).hooks
+          foreach ($event in 'UserPromptSubmit', 'PreToolUse') {
+            if (@($groups.$event.hooks | Where-Object { $_.command -match '^& .*hook --agent codex$' }).Count -ne 1) {
+              throw "보호 재개 뒤 훅 복원 실패 $event"
+            }
+          }
           $expected = "ExpandString|$env:LOCALAPPDATA\pii-agent-guard\shims;$mine"
           if ((Get-UserPath) -ne $expected) { throw "PATH가 달라짐 $(Get-UserPath)" }
 

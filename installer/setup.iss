@@ -3,7 +3,7 @@
 ; 설치 중 본인이 자주 사용하는 AI 에이전트 · IDE · 환경변수 · 하단 바 스타일을 직접 선택할 수 있다.
 
 #ifndef AppVersion
-  #define AppVersion "0.2.7"
+  #define AppVersion "0.2.8"
 #endif
 
 [Setup]
@@ -63,6 +63,7 @@ var
   EnvSystemPage: TInputOptionWizardPage;
   WidgetStylePage: TInputOptionWizardPage;
   ProtectModePage: TInputOptionWizardPage;
+  PreserveProfile: Boolean;
 
 function HasDir(const RelPath: String): Boolean;
 begin
@@ -183,6 +184,9 @@ var
 begin
   Result := '';
   Exe := ExpandConstant('{app}\pii-guard.exe');
+  // 자동 업데이트 중에는 사용자가 이미 선택한 보호 대상과 모드를 유지한다.
+  PreserveProfile := WizardSilent and FileExists(Exe) and
+    FileExists(ExpandConstant('{localappdata}\pii-agent-guard\policy.json'));
   if FileExists(Exe) then
     Exec(Exe, 'stop', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
@@ -191,6 +195,11 @@ function GetInitParameters(Param: String): String;
 var
   Agents, Ides, DockApps, StyleName, ModeName, Args: String;
 begin
+  if PreserveProfile then begin
+    Result := 'init --preserve-profile';
+    Exit;
+  end;
+
   Agents := '';
   if EnvToolsPage.Values[0] then Agents := JoinCsv(Agents, 'claude');
   if EnvToolsPage.Values[1] then Agents := JoinCsv(Agents, 'codex');

@@ -19,6 +19,7 @@ fs.mkdirSync(process.env.PII_GUARD_USER_HOME, { recursive: true });
 const { scanText, scanFile } = await import('../src/engine.mjs');
 const {
   loadPolicy,
+  setEnabled,
   setAction,
   setMode,
   addAlwaysBlock,
@@ -32,6 +33,7 @@ const {
   detectInstalledEnvironment,
   initAll,
   installClaudeConfig,
+  installCodexConfig,
   installLoginAutoStart,
   installShellAutoStart,
   installShims,
@@ -40,6 +42,7 @@ const {
   runDoctor,
   uninstallAll,
   uninstallClaudeConfig,
+  uninstallCodexConfig,
   uninstallLoginAutoStart,
   uninstallShellAutoStart,
   uninstallUnixShellEnv,
@@ -282,6 +285,73 @@ await test('설치기 비파괴적 병합: 기존 Herdr 상태 훅 보존 및 un
   assert.equal(afterUninstall.env, undefined, '우리 env만 제거됨');
 });
 
+await test('Codex 보호 중지와 재개 시 기존 혼합 그룹 보존, 이전 명령 교체, 훅 중복 방지', async () => {
+  const paths = getPaths();
+  const file = paths.codexHooks;
+  const read = () => JSON.parse(fs.readFileSync(file, 'utf8'));
+  const other = { type: 'command', command: 'herdr-hook --report-state' };
+  const legacy = { type: 'command', command: '"C:\\PII Agent Guard\\pii-guard.exe" hook --agent codex' };
+  const status = { type: 'command', command: '"C:\\PII Agent Guard\\pii-guard.exe" status' };
+  const original = {
+    description: '그대로 유지',
+    hooks: { UserPromptSubmit: [{ hooks: [other, status] }], Stop: [{ hooks: [other] }] },
+  };
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(original));
+  setEnabled(false);
+  setEnabled(true);
+  assert.deepEqual(read(), original, '설치 없이 토글한 경우 새 훅을 추가하지 않음');
+
+  const old = read();
+  old.hooks.UserPromptSubmit[0].hooks.unshift(legacy);
+  old.hooks.PreToolUse = [{ matcher: 'Read|Bash|Grep', hooks: [legacy] }];
+  fs.writeFileSync(file, JSON.stringify(old));
+  setEnabled(false);
+  setEnabled(false);
+  assert.deepEqual(read(), original);
+  assert.equal((await evaluateHook('codex', { prompt: '010-0000-0000' })).stdout, '{}');
+
+  // 보호 중지 중 업데이트해도 훅을 다시 등록하지 않는다.
+  const result = initAll({ preserveProfile: true, ides: [] });
+  assert.equal(result.codex.paused, true);
+  assert.deepEqual(read(), original);
+  const doctor = await runDoctor({ running: true });
+  assert.equal(doctor.checks.find((c) => c.name === 'Codex 훅 설정').ok, true);
+  setEnabled(true);
+  const active = read();
+  assert.deepEqual(active.hooks.UserPromptSubmit[0], original.hooks.UserPromptSubmit[0]);
+  assert.equal(active.hooks.UserPromptSubmit.length, 2);
+  assert.equal(active.hooks.PreToolUse.length, 1);
+  const handler = active.hooks.UserPromptSubmit[1].hooks[0];
+  assert.deepEqual(active.hooks.PreToolUse[0].hooks, [handler]);
+  assert.equal(handler.statusMessage, '개인정보 검사');
+  assert.equal(handler.command.startsWith('& '), process.platform === 'win32');
+  assert.match(handler.command, /hook --agent codex$/);
+  setEnabled(true);
+  assert.deepEqual(read(), active);
+  setEnabled(false);
+  uninstallCodexConfig(paths);
+  setEnabled(true);
+  assert.deepEqual(read(), original, '중지한 채 제거하면 다시 켜도 복원하지 않음');
+  uninstallAll();
+});
+
+await test('Codex 보호 중지 상태로 처음 설치한 뒤 복원하고 손상된 설정은 덮어쓰지 않음', async () => {
+  const paths = getPaths();
+  fs.rmSync(paths.codexHooks, { force: true });
+  setEnabled(false);
+  installCodexConfig(paths, false);
+  assert.equal(fs.existsSync(paths.codexHooks), false);
+  setEnabled(true);
+  assert.ok(JSON.parse(fs.readFileSync(paths.codexHooks, 'utf8')).hooks.PreToolUse.length);
+  for (const raw of ['{', '[]', '{"hooks":{"PreToolUse":{}}}']) {
+    fs.writeFileSync(paths.codexHooks, raw);
+    assert.throws(() => installCodexConfig(paths, false));
+    assert.equal(fs.readFileSync(paths.codexHooks, 'utf8'), raw);
+  }
+  fs.rmSync(paths.codexHooks);
+});
+
 await test('다중 IDE 네이티브 상태바 확장 · 맞춤 프로필 선택 · widget-dock.json 동기화', async () => {
   const paths = getPaths();
   const ideExtRoots = [
@@ -318,6 +388,9 @@ await test('다중 IDE 네이티브 상태바 확장 · 맞춤 프로필 선택 
 
   assert.equal(res.claude.skipped, undefined);
   assert.equal(res.codex.skipped, true, '선택하지 않은 Codex는 건너뛰어야 함');
+  setEnabled(false);
+  setEnabled(true);
+  assert.equal(fs.existsSync(paths.codexHooks), false, 'Codex를 제외했다면 토글해도 훅 파일을 만들지 않음');
   assert.equal(res.antigravity.skipped, undefined);
   assert.equal(res.userEnv.addPath, true);
   assert.equal(res.userEnv.setProxyEnv, false);

@@ -4,6 +4,9 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { PACKAGE_ROOT, getPaths, isAsciiPath } from './paths.mjs';
 import { getSelfInvoke, isStandaloneExe, readAssetText } from './runtime.mjs';
+import {
+  backupFile, checkCodexHooks, hookCommandFor, installCodexConfig, readJsonSafe, uninstallCodexConfig,
+} from './hook-config.mjs';
 import { ensureLocalCA } from './cert.mjs';
 import {
   DEFAULT_INSTALL_PROFILE,
@@ -14,6 +17,8 @@ import {
   normalizeInstallProfile,
   savePolicy,
 } from './policy.mjs';
+
+export { installCodexConfig, uninstallCodexConfig };
 
 export const HOOK_MARKER = 'pii-agent-guard';
 export const NO_PROXY_VALUE = 'localhost,127.0.0.1,::1,*.local';
@@ -28,45 +33,6 @@ export const PROXY_ENV_KEYS = [
 
 function ensureDir(filePath) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-}
-
-function readJsonSafe(filePath, fallback = {}) {
-  if (!fs.existsSync(filePath)) return fallback;
-  const raw = fs.readFileSync(filePath, 'utf8').trim();
-  return raw ? JSON.parse(raw) : fallback;
-}
-
-function backupFile(filePath, backupDir) {
-  if (!fs.existsSync(filePath)) return null;
-  fs.mkdirSync(backupDir, { recursive: true });
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const name = path.basename(filePath);
-  const dest = path.join(backupDir, `${name}.${stamp}.bak`);
-  fs.copyFileSync(filePath, dest);
-  return dest;
-}
-
-function ensureAsciiEntry(paths) {
-  fs.mkdirSync(paths.shimsDir, { recursive: true });
-  const entryFile = path.join(paths.shimsDir, 'pii-guard-entry.mjs');
-  const realCli = path.join(PACKAGE_ROOT, 'bin', 'pii-guard.mjs');
-  // 비ASCII 경로를 안전하게 유니코드 이스케이프로 직렬화해 Windows CMD/PowerShell 5.1 인코딩 깨짐을 원천 차단
-  const escaped = JSON.stringify(realCli).replace(/[\u0080-\uFFFF]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
-  const code = `import { pathToFileURL } from 'node:url';\nawait import(pathToFileURL(${escaped}).href);\n`;
-  fs.writeFileSync(entryFile, code, 'utf8');
-  return entryFile;
-}
-
-function formatSelfCommand(paths, extraArgs = []) {
-  if (isStandaloneExe()) {
-    return [`"${process.execPath}"`, ...extraArgs].join(' ');
-  }
-  const entryPath = ensureAsciiEntry(paths);
-  return [`"${process.execPath}"`, `"${entryPath}"`, ...extraArgs].join(' ');
-}
-
-function hookCommandFor(agent, paths) {
-  return formatSelfCommand(paths, ['hook', '--agent', agent]);
 }
 
 function isOurHookEntry(entry) {
@@ -180,44 +146,6 @@ export function uninstallClaudeConfig(paths) {
   if (fs.existsSync(getClaudeEnvFile(paths))) fs.unlinkSync(getClaudeEnvFile(paths));
 
   fs.writeFileSync(paths.claudeSettings, JSON.stringify(data, null, 2), 'utf8');
-  return true;
-}
-
-export function installCodexConfig(paths) {
-  const data = readJsonSafe(paths.codexHooks, {});
-  const backup = backupFile(paths.codexHooks, paths.backupDir);
-
-  if (!data.hooks || typeof data.hooks !== 'object') data.hooks = {};
-  const cmd = hookCommandFor('codex', paths);
-
-  data.hooks.UserPromptSubmit = upsertHookGroup(data.hooks.UserPromptSubmit, {
-    hooks: [{ type: 'command', command: cmd, timeout: 15 }],
-  });
-  data.hooks.PreToolUse = upsertHookGroup(data.hooks.PreToolUse, {
-    matcher: 'Read|Bash|Grep',
-    hooks: [{ type: 'command', command: cmd, timeout: 15 }],
-  });
-
-  ensureDir(paths.codexHooks);
-  fs.writeFileSync(paths.codexHooks, JSON.stringify(data, null, 2), 'utf8');
-  return { file: paths.codexHooks, backup };
-}
-
-export function uninstallCodexConfig(paths) {
-  if (!fs.existsSync(paths.codexHooks)) return false;
-  const data = readJsonSafe(paths.codexHooks, {});
-  backupFile(paths.codexHooks, paths.backupDir);
-
-  if (data.hooks && typeof data.hooks === 'object') {
-    for (const ev of ['UserPromptSubmit', 'PreToolUse']) {
-      if (Array.isArray(data.hooks[ev])) {
-        const cleaned = removeOurHooks(data.hooks[ev]);
-        if (cleaned.length) data.hooks[ev] = cleaned;
-        else delete data.hooks[ev];
-      }
-    }
-  }
-  fs.writeFileSync(paths.codexHooks, JSON.stringify(data, null, 2), 'utf8');
   return true;
 }
 
@@ -1191,7 +1119,7 @@ export function initAll(options = {}) {
     ? installClaudeConfig(paths, proxyUrl, ca)
     : { file: paths.claudeSettings, skipped: true, removed: uninstallClaudeConfig(paths) };
   const codex = agentSet.has('codex')
-    ? installCodexConfig(paths)
+    ? installCodexConfig(paths, state.prefs.enabled !== false)
     : { file: paths.codexHooks, skipped: true, removed: uninstallCodexConfig(paths) };
   const antigravity = agentSet.has('antigravity')
     ? installAntigravityConfig(paths)
@@ -1393,7 +1321,6 @@ export async function runDoctor(daemonStatus) {
   const agentSet = new Set(profile.agents);
 
   const claudeData = readJsonSafe(paths.claudeSettings, {});
-  const codexData = readJsonSafe(paths.codexHooks, {});
   const agyData = readJsonSafe(paths.antigravityHooks, {});
 
   const checks = [
@@ -1419,8 +1346,9 @@ export async function runDoctor(daemonStatus) {
     },
     {
       name: 'Codex 훅 설정',
-      ok: !agentSet.has('codex') || (Array.isArray(codexData.hooks?.UserPromptSubmit) && codexData.hooks.UserPromptSubmit.some(isOurHookEntry)),
-      detail: agentSet.has('codex') ? paths.codexHooks : '선택 안 함 (맞춤 설정에서 제외)',
+      ...(agentSet.has('codex')
+        ? checkCodexHooks(paths, state.prefs.enabled !== false)
+        : { ok: true, detail: '선택 안 함 (맞춤 설정에서 제외)' }),
     },
     {
       name: 'Antigravity 훅 설정',
